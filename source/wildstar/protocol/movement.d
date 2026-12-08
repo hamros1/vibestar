@@ -3,10 +3,48 @@ module wildstar.protocol.movement;
 import std.exception : enforce;
 import std.math : isFinite;
 import wildstar.world.map : MovementBatch, MovementCommand, MovementKind;
+import wildstar.world.creature : CreatureSpawn;
 import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.frame : encodeFrame;
 
 @safe:
+
+/// Send the remaining portion of a walk, including to a viewer arriving mid-leg.
+ubyte[] creatureMovement(const ref CreatureSpawn creature)
+{
+    BitWriter b;
+    auto now = cast(uint)creature.sampleTime;
+    b.put!32(creature.unitId);
+    b.put!32(now);
+    b.put!1(0); // keep the clock established by UnitCreate
+    b.put!1(1); // server movement
+    b.put!5(4);
+    b.put!5(MovementKind.time);
+    b.put!32(now);
+    b.put!5(MovementKind.rotation);
+    b.vector([creature.location.yaw, 0f, 0f]);
+    b.put!1(0);
+    b.put!5(MovementKind.state);
+    b.put!32(creature.walking ? 2 : 0); // Move or idle
+    if (creature.walking)
+    {
+        b.put!5(3); // SetPositionKeys
+        b.put!10(2);
+        b.put!32(now);
+        b.put!32(cast(uint)creature.walkEnd);
+        b.vector(creature.location.position);
+        b.vector(creature.destination);
+        b.put!2(0); // linear interpolation
+        b.put!32(0); // elapsed offset
+    }
+    else
+    {
+        b.put!5(MovementKind.position);
+        b.vector(creature.location.position);
+    }
+    b.put!1(0); // snap to the start of this command
+    return encodeFrame(0x0638, b.bytes);
+}
 
 /// Read the entire batch before making any change to a live unit.
 MovementBatch readMovement(const(ubyte)[] body)

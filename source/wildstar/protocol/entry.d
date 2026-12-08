@@ -3,7 +3,11 @@ module wildstar.protocol.entry;
 import std.algorithm : min;
 import std.bitmanip : littleEndianToNative;
 import std.exception : enforce;
-import wildstar.world.map : WorldUnit, MapRequest, MapAction;
+import wildstar.world.character : CharacterLocation;
+import wildstar.world.creature : CreatureSpawn;
+import wildstar.world.combat : stalkerClass;
+import wildstar.protocol.combat : writeStarterItem;
+import wildstar.world.map : WorldUnit, MapRequest, MapAction, MovementCommand;
 import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.movement : readMovement, writeCommand;
 import wildstar.protocol.frame : encodeFrame, Packet;
@@ -35,34 +39,60 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!3(0); // PvP flags
     b.put!8(0); // premium tier
     b.put!14(0); // title
+    writeUnitState(b, player.location, player.health, 1, c.option.faction, 0,
+        player.senderTime, player.activeMotion);
+    return encodeFrame(0x0262, b.bytes);
+}
 
+ubyte[] creatureUnitCreate(const ref CreatureSpawn creature)
+{
+    BitWriter b;
+    b.put!32(creature.unitId);
+    b.put!6(0); // non-player unit
+    b.put!18(creature.creatureId);
+    b.put!8(0); // quest objective index
+    writeUnitState(b, creature.location, creature.health, creature.level, creature.faction,
+        creature.displayId, cast(uint)creature.sampleTime, null,
+        creature.trainingTarget ? creature.maxHealth : 0);
+    return encodeFrame(0x0262, b.bytes);
+}
+
+private void writeUnitState(ref BitWriter b, CharacterLocation location, uint health, uint level,
+    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0)
+{
     b.put!8(0); // unit flags
     b.put!5(2); // two integer stats
     b.put!5(0); // health stat
     b.put!2(0); // integer
-    b.put!32(player.health);
+    b.put!32(health);
     b.put!5(10); // level stat
     b.put!2(0);
-    b.put!32(1);
-    b.put!32(player.senderTime);
+    b.put!32(level);
+    b.put!32(senderTime);
     uint commandCount = 2; // position and facing
-    foreach (ref cmd; player.activeMotion)
+    foreach (ref cmd; motion)
         if (cmd.length) ++commandCount;
     b.put!5(commandCount);
     b.put!5(2); // set position
-    b.vector(player.location.position);
+    b.vector(location.position);
     b.put!1(0);
     b.put!5(14); // set rotation
-    b.vector([player.location.yaw, 0f, 0f]);
+    b.vector([location.yaw, 0f, 0f]);
     b.put!1(0);
-    foreach (ref cmd; player.activeMotion)
+    foreach (ref cmd; motion)
         if (cmd.length) writeCommand(b, cmd);
-    b.put!8(0); // properties
+    b.put!8(maxHealth ? 1 : 0);
+    if (maxHealth)
+    {
+        b.put!8(7); // maximum health, base and current property value
+        b.putFloat(maxHealth);
+        b.putFloat(maxHealth);
+    }
     b.put!7(0); // item visuals
     b.put!9(0); // active spells
     b.put!32(0); // spell ID
-    b.put!14(c.option.faction);
-    b.put!14(c.option.faction);
+    b.put!14(faction);
+    b.put!14(faction);
     b.put!32(0); // tagged by unit
     b.put!64(0); // tagged by group
     // Vendor prerequisite, decor identity, and cluster each use the empty union arm.
@@ -72,20 +102,28 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
         b.put!1(0);
     }
     b.put!14(0);
-    b.put!17(0); // display override
+    b.put!17(displayId);
     b.put!15(0); // outfit
-    return encodeFrame(0x0262, b.bytes);
 }
 
-private ubyte[] initialPlayerState()
+private ubyte[] initialPlayerState(const WorldUnit player)
 {
     BitWriter b;
-    b.put!32(0); // inventory count
+    bool stalker = player.character.option.classId == stalkerClass;
+    b.put!32(stalker ? 1 : 0); // inventory count
+    if (stalker)
+    {
+        // CharacterCreation equipment for build 16042. The stock HUD waits for slot 16.
+        uint claws = player.character.option.faction == 167 ? 81349 : 81355;
+        writeStarterItem(b, (1UL << 32) | player.id, claws, 0, 16);
+    }
     foreach (i; 0 .. 15)
         b.put!64(0); // currencies
     b.put!64(0); // money trade limit
-    foreach (i; 0 .. 5)
-        b.put!32(0); // XP, rest XP, proficiencies and elder points
+    b.put!32(0); // XP
+    b.put!32(0); // rest XP
+    b.put!32(stalker ? 0x100004 : 0); // Class.StartingItemProficiencies
+    b.put!64(0); // elder points
     b.put!3(0); // action set
     b.put!16(0); // augmentation bonus
     b.put!32(0);
@@ -157,7 +195,7 @@ ubyte[][] arrivalPackets(const WorldUnit player, ushort realm)
     return [encodeFrame(0x00ad, enter.bytes), playerUnitCreate(player, realm),
         encodeFrame(0x019b, owner.bytes), unitPathType(player),
         encodeFrame(0x00f1, settings.bytes), encodeFrame(0x0636, control.bytes),
-        initialPlayerState(), encodeFrame(0x06bc, path.bytes)];
+        initialPlayerState(player), encodeFrame(0x06bc, path.bytes)];
 }
 
 MapRequest readMapRequest(Packet inner)

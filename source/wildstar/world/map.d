@@ -1,7 +1,12 @@
 module wildstar.world.map;
 
 import std.exception : enforce;
+import core.time : MonoTime, seconds, msecs;
+import std.algorithm : min;
+import std.math : cos, sin;
+import wildstar.world.combat;
 import wildstar.world.character : Character, CharacterLocation;
+import wildstar.world.creature : CreatureSpawn;
 
 enum MovementKind : uint
 {
@@ -44,8 +49,11 @@ struct MapRequest
 enum MapEvent { none, entered, logoutStarted, left }
 
 enum PeerAction { appeared, moved, disappeared }
+private alias ObserveHit = void delegate(const ref CombatHit, bool showCast);
+private alias ObserveHealth = void delegate(uint, uint);
 private alias Observe = void delegate(PeerAction, WorldUnit, MovementBatch, bool);
 private alias Hear = void delegate(WorldUnit, ChatLine);
+private alias ObserveCreature = void delegate(const ref CreatureSpawn, PeerAction);
 
 /// One visit to the map. Only the owning session's worker dispatches requests to this unit.
 final class WorldUnit
@@ -63,6 +71,12 @@ final class WorldUnit
 
     private LocalMap map;
     private Observe observe;
+    private ObserveCreature observeCreature;
+    private ObserveHit observeHit;
+    private ObserveHealth observeHealth;
+    private MonoTime nextCast;
+    private uint selectedCreature;
+    private bool[uint] visibleCreatures;
     private Hear hear;
     // A viewer is present from create to destroy. Its first relay resets the clock.
     private bool[uint] viewers;
@@ -198,6 +212,23 @@ final class LocalMap
 {
     private WorldUnit[ulong] units;
     private uint lastUnit;
+    private uint lastCast;
+    private CreatureSpawn[][ushort] creaturesByWorld;
+
+    this(CreatureSpawn[] spawns)
+    {
+        foreach (spawn; spawns)
+        {
+            spawn.unitId = allocateUnitId();
+            creaturesByWorld[spawn.location.world] ~= spawn;
+        }
+    }
+
+    private uint allocateUnitId()
+    {
+        enforce(lastUnit < uint.max, "World unit IDs exhausted");
+        return ++lastUnit;
+    }
 
     WorldUnit enter(Character character)
     {
@@ -205,8 +236,7 @@ final class LocalMap
         {
             if (character.id in units)
                 return null;
-            enforce(lastUnit < uint.max, "World unit IDs exhausted");
-            auto unit = new WorldUnit(this, ++lastUnit, character);
+            auto unit = new WorldUnit(this, allocateUnitId(), character);
             units[character.id] = unit;
             return unit;
         }
@@ -216,12 +246,12 @@ final class LocalMap
     private enum leaveRadius = 160;
     private enum sayRadius = 155;
 
-    private static double distanceSquared(const WorldUnit a, const WorldUnit b) @safe
+    private static double distanceSquared(CharacterLocation a, CharacterLocation b) @safe
     {
         double squared = 0;
         foreach (i; 0 .. 3)
         {
-            double delta = cast(double)a.currentLocation.position[i] - b.currentLocation.position[i];
+            double delta = cast(double)a.position[i] - b.position[i];
             squared += delta * delta;
         }
         return squared;
@@ -237,7 +267,7 @@ final class LocalMap
                 continue;
 
             auto first = other.id in unit.viewers;
-            auto squared = distanceSquared(unit, other);
+            auto squared = distanceSquared(unit.location, other.location);
             if (!first)
             {
                 if (squared <= enterRadius * enterRadius)
@@ -261,6 +291,55 @@ final class LocalMap
                 *first = false;
             }
         }
+
+        auto creatures = unit.location.world in creaturesByWorld;
+        if (creatures is null) return;
+        foreach (ref creature; *creatures)
+            updateCreatureVisibility(unit, creature, false);
+    }
+
+    private void updateCreatureVisibility(WorldUnit unit, const ref CreatureSpawn creature, bool movementChanged)
+    {
+        bool visible = (creature.unitId in unit.visibleCreatures) !is null;
+        auto radius = visible ? leaveRadius : enterRadius;
+        bool nearby = distanceSquared(unit.location, creature.location) <= radius * radius;
+        if (nearby != visible)
+        {
+            if (nearby)
+                unit.visibleCreatures[creature.unitId] = true;
+            else
+            {
+                unit.visibleCreatures.remove(creature.unitId);
+                if (unit.selectedCreature == creature.unitId) unit.selectedCreature = 0;
+            }
+            unit.observeCreature(creature, nearby ? PeerAction.appeared : PeerAction.disappeared);
+        }
+        else if (visible && movementChanged)
+            unit.observeCreature(creature, PeerAction.moved);
+    }
+
+    void tick(ulong milliseconds)
+    {
+        synchronized (this)
+        {
+            foreach (world, creatures; creaturesByWorld)
+                foreach (ref creature; creatures)
+                {
+                    if (creature.trainingTarget && creature.health < creature.maxHealth &&
+                        MonoTime.currTime >= creature.recoverAt)
+                    {
+                        creature.health = creature.maxHealth;
+                        foreach (viewer; units)
+                            if (creature.unitId in viewer.visibleCreatures)
+                                viewer.observeHealth(creature.unitId, creature.health);
+                    }
+                    if (!creature.wanderRadius) continue;
+                    auto changed = creature.advance(milliseconds);
+                    foreach (unit; units)
+                        if (unit.location.world == world && unit.observeCreature !is null)
+                            updateCreatureVisibility(unit, creature, changed);
+                }
+        }
     }
 
     void say(WorldUnit speaker, ChatLine line)
@@ -274,19 +353,67 @@ final class LocalMap
             {
                 if (listener !is speaker && listener.hear !is null &&
                     listener.location.world == speaker.location.world &&
-                    distanceSquared(speaker, listener) <= sayRadius * sayRadius)
+                    distanceSquared(speaker.location, listener.location) <= sayRadius * sayRadius)
                     listener.hear(speaker, line);
             }
         }
     }
 
+    void selectTarget(WorldUnit player, uint target)
+    {
+        synchronized (this)
+            player.selectedCreature = (target in player.visibleCreatures) !is null ? target : 0;
+    }
+
+    CastResult castShred(WorldUnit caster, CastRequest request)
+    {
+        synchronized (this)
+        {
+            if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned ||
+                caster.character.option.classId != stalkerClass) return CastResult.unknown;
+            if (request.slot) return CastResult.invalidSlot;
+            if (!request.target) request.target = caster.selectedCreature;
+            if (request.target !in caster.visibleCreatures) return CastResult.noTarget;
+            foreach (ref target; creaturesByWorld[caster.location.world])
+            {
+                if (target.unitId != request.target) continue;
+                if (!target.trainingTarget) return CastResult.friendly;
+                if (distanceSquared(caster.location, target.location) > shredRange * shredRange)
+                    return CastResult.tooFar;
+                auto dx = target.location.position[0] - caster.location.position[0];
+                auto dz = target.location.position[2] - caster.location.position[2];
+                if (-sin(caster.location.yaw)*dx - cos(caster.location.yaw)*dz < 0)
+                    return CastResult.facing;
+                auto now = MonoTime.currTime;
+                if (now < caster.nextCast) return CastResult.cooldown;
+                caster.nextCast = now + shredCooldownMs.msecs;
+                // Training dummies survive at one health and recover after practice.
+                auto damage = min(target.health - 1, shredDamage);
+                target.health -= damage;
+                target.recoverAt = now + 5.seconds;
+                if (++lastCast == 0) ++lastCast;
+                auto hit = CombatHit(lastCast, caster.id, target.unitId, damage, target.health,
+                    caster.location, target.location, request);
+                foreach (viewer; units)
+                    if (target.unitId in viewer.visibleCreatures)
+                        viewer.observeHit(hit, viewer is caster || (caster.id in viewer.viewers) !is null);
+                return CastResult.ok;
+            }
+            return CastResult.noTarget;
+        }
+    }
+
     // The owner's entry-complete packet has already been queued.
-    void show(WorldUnit unit, Observe observe, Hear hear)
+    void show(WorldUnit unit, Observe observe, Hear hear, ObserveCreature observeCreature,
+        ObserveHit observeHit, ObserveHealth observeHealth)
     {
         synchronized (this)
         {
             unit.observe = observe;
             unit.hear = hear;
+            unit.observeCreature = observeCreature;
+            unit.observeHit = observeHit;
+            unit.observeHealth = observeHealth;
             updateVisibility(unit, MovementBatch.init);
         }
     }
@@ -308,8 +435,55 @@ final class LocalMap
             }
             unit.observe = null;
             unit.hear = null;
+            unit.observeCreature = null;
+            unit.observeHit = null;
+            unit.observeHealth = null;
+            unit.visibleCreatures = null;
             unit.viewers = null;
             units.remove(unit.character.id);
         }
     }
+}
+
+unittest
+{
+    import std.math : isClose, sqrt;
+    CreatureSpawn spawn;
+    spawn.home = CharacterLocation(3460, [0f, 0f, 0f], 0);
+    spawn.location = spawn.home;
+    spawn.wanderRadius = 5;
+    auto map = new LocalMap([spawn]);
+    map.tick(1_000);
+    auto leg = map.creaturesByWorld[3460][0];
+    assert(leg.walking);
+    auto distance = sqrt(LocalMap.distanceSquared(leg.home,
+        CharacterLocation(3460, leg.destination, leg.location.yaw)));
+
+    // A stationary observer starts just outside entry range along the walk.
+    Character player;
+    player.id = 1;
+    player.location = leg.home;
+    foreach (i; 0 .. 3)
+        player.location.position[i] = cast(float)(leg.destination[i] * (128 + distance/4) / distance);
+    auto unit = map.enter(player);
+    PeerAction[] events;
+    void observe(const ref CreatureSpawn c, PeerAction action)
+    {
+        events ~= action;
+        if (action == PeerAction.appeared)
+        {
+            assert(c.walking && c.sampleTime < c.walkEnd);
+            assert(isClose(c.location.position[0], leg.destination[0]/2, 0.01, 0.005));
+            assert(isClose(c.location.position[2], leg.destination[2]/2, 0.01, 0.005));
+        }
+    }
+    map.show(unit, (action, other, movement, reset) {}, (speaker, line) {}, &observe,
+        (hit, showCast) {}, (id, health) {});
+    assert(events.length == 0);
+    map.tick((1_000 + leg.walkEnd) / 2);
+    map.tick(leg.walkEnd);
+    assert(events == [PeerAction.appeared, PeerAction.moved]);
+    map.leave(unit);
+    map.tick(leg.walkEnd + 2_000);
+    assert(events.length == 2);
 }

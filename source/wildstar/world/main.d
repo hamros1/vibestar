@@ -5,6 +5,7 @@ import std.getopt : defaultGetoptPrinter, getopt;
 import std.stdio : stderr;
 import wildstar.mysql : DbConfig, MySql, loadMySql;
 import wildstar.realm : LocalRealm;
+import wildstar.world.creature : CreatureSpawn, loadCreatureSpawns;
 import wildstar.world.server : listenWorld;
 
 int main(string[] args)
@@ -26,6 +27,7 @@ int main(string[] args)
         realm.validateName();
         loadMySql();
         auto database = DbConfig.fromEnvironment();
+        CreatureSpawn[] spawns;
         {
             auto db = new MySql(database);
             scope (exit) db.close();
@@ -33,8 +35,10 @@ int main(string[] args)
                 ON r.owner=c.owner AND r.realm=c.realm
                 LEFT JOIN character_locations l ON l.character_id=c.id LIMIT 0`)();
             db.query!"SELECT owner FROM realm_tickets LIMIT 0"();
+            spawns = loadCreatureSpawns(db, realm.id);
         }
-        listenWorld(realm, database, creationTable);
+        stderr.writefln("Loaded %s creature spawns for realm %s", spawns.length, realm.id);
+        listenWorld(realm, database, creationTable, spawns);
         return 0;
     }
     catch (Exception e)

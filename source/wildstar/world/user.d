@@ -7,13 +7,16 @@ import std.stdio : stderr;
 import std.uni : toLower;
 import wildstar.world.character : CharacterLocation, CreationCatalog, CreateResult, CreateStatus;
 import wildstar.world.characterstore : CharacterStore;
+import wildstar.world.creature : CreatureSpawn;
+import wildstar.world.combat : CastResult, CombatHit, stalkerClass;
+import wildstar.protocol.combat;
 import wildstar.world.map : LocalMap, MapEvent, WorldUnit, MovementBatch, PeerAction, ChatLine;
 import wildstar.world.outbox : WorldOutbox;
-import wildstar.protocol.movement : unitMovement;
+import wildstar.protocol.movement : creatureMovement, unitMovement;
 import wildstar.protocol.characters : characterList, creationResult, selectionUnavailable, slotEntitlement;
 import wildstar.protocol.chat : ChatChannel, Whisper, chatAccepted, chatReceived, chatSend,
     chatWhisper, readSay, readWhisper, realmTag, whisperFailed;
-import wildstar.protocol.entry : arrivalPackets, entryComplete, playerUnitCreate, unitPathType, unitDestroyed, logoutCountdown, readMapRequest, returnToRoster;
+import wildstar.protocol.entry : arrivalPackets, creatureUnitCreate, entryComplete, playerUnitCreate, unitPathType, unitDestroyed, logoutCountdown, readMapRequest, returnToRoster;
 import wildstar.protocol.envelope : buildKey, openClientEnvelope, openTagged, worldKey;
 import wildstar.protocol.frame : Packet;
 import wildstar.protocol.world : PregameAction, PregameRequest, readPregame, readWorldHello, realmList;
@@ -130,6 +133,7 @@ private struct UserSession
     ulong key;
     WorldOutbox outbox;
     WorldUnit unit;
+    debug (CombatTrace) private bool[ushort] seenOpcodes;
 
     void run()
     {
@@ -168,11 +172,30 @@ private struct UserSession
 
     private void inWorld(Packet packet)
     {
-        if (packet.opcode != 0x038c)
-            return;
+        // Selection and casts can arrive directly or inside the tagged frame.
         ubyte tag;
-        auto inner = openTagged(packet.body, tag);
-        if (tag == 3)
+        bool tagged = packet.opcode == 0x038c;
+        auto inner = tagged ? openTagged(packet.body, tag) : packet;
+        debug (CombatTrace)
+        {
+            if (inner.opcode !in seenOpcodes)
+            {
+                seenOpcodes[inner.opcode] = true;
+                stderr.writefln("World input unit=%s opcode=%04x tag=%s length=%s",
+                    unit.id, inner.opcode, tag, inner.body.length);
+            }
+        }
+        if (inner.opcode == targetSelect)
+        {
+            auto target = readTarget(inner);
+            debug (CombatTrace) stderr.writefln("Select unit=%s target=%s", unit.id, target);
+            user.world.selectTarget(unit, target);
+        }
+        else if (inner.opcode == castAtUnit || inner.opcode == castButton)
+            handleCast(inner);
+        else if (!tagged)
+            return;
+        else if (tag == 3)
             onWorldEvent(unit.update(readMapRequest(inner), &saveLocation));
         else if (tag == realmTag && inner.opcode == chatWhisper)
             user.whisper(unit, readWhisper(inner.body));
@@ -181,6 +204,49 @@ private struct UserSession
             auto line = readSay(inner.body);
             if (line.text.length)
                 user.world.say(unit, line);
+        }
+    }
+
+    private void handleCast(Packet packet)
+    {
+        auto request = readCast(packet);
+        if (request.released) return;
+        auto result = user.world.castShred(unit, request);
+        debug (CombatTrace) stderr.writefln("Cast unit=%s opcode=%04x slot=%s target=%s result=%s",
+            unit.id, packet.opcode, request.slot, request.target, result);
+        if (result != CastResult.ok)
+            outbox.send(castFailed(request.clientId, result));
+    }
+
+    private void observeHit(const ref CombatHit hit, bool showCast)
+    {
+        if (!showCast)
+            return observeHealth(hit.target, hit.health);
+        if (unit.id == hit.caster && hit.request.hasClientId)
+            outbox.send(castConfirmed(hit));
+        foreach (frame; shredHit(hit)) outbox.send(frame);
+        if (unit.id == hit.caster) outbox.send(shredCooldown());
+    }
+
+    private void observeHealth(uint id, uint health)
+    {
+        outbox.send(healthChanged(id, health));
+    }
+
+    private void observeCreature(const ref CreatureSpawn creature, PeerAction action)
+    {
+        final switch (action)
+        {
+            case PeerAction.appeared:
+                outbox.send(creatureUnitCreate(creature));
+                if (creature.walking) outbox.send(creatureMovement(creature));
+                break;
+            case PeerAction.moved:
+                outbox.send(creatureMovement(creature));
+                break;
+            case PeerAction.disappeared:
+                outbox.send(unitDestroyed(creature.unitId));
+                break;
         }
     }
 
@@ -234,6 +300,8 @@ private struct UserSession
         }
         foreach (reply; arrivalPackets(unit, user.realm.id))
             outbox.send(reply);
+        if (unit.character.option.classId == stalkerClass)
+            foreach (reply; starterActionBar(unit.id)) outbox.send(reply);
     }
 
     private void saveLocation(CharacterLocation location)
@@ -247,7 +315,7 @@ private struct UserSession
         {
             case MapEvent.entered:
                 user.arrive(unit, outbox);
-                user.world.show(unit, &observe, &hear);
+                user.world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth);
                 break;
             case MapEvent.logoutStarted:
                 outbox.send(logoutCountdown());

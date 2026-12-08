@@ -84,13 +84,35 @@ For a build-16042 client, extract `DB/CharacterCreation.tbl` from the client’s
 
 Select a character by its permanent roster ID. The server checks its owner and realm, reserves it for the session, and spawns it at its last saved location. Characters without a saved location start at the novice spawn in world 3460. A missing, foreign, or already active character returns a selection failure and leaves the roster available. Logging out returns the player to the roster on the same connection. Disconnecting releases the character even during loading.
 
-The spawned unit carries the saved name, race, sex, class, faction, path and up to 63 bone settings, the limit of the unit packet. The roster preserves the full bone list. The local starting health is 1000. Appearance options remain stored for future item visuals. Players can walk and turn locally. World accepts movement after world entry and acknowledgement of movement control. It keeps the latest finite absolute coordinates and facing reported by the client. While riding a platform, the character retains its last absolute location for the next login. Starter equipment is pending.
+The spawned unit carries the saved name, race, sex, class, faction, path and up to 63 bone settings, the limit of the unit packet. The roster preserves the full bone list. The local starting health is 1000. Appearance options remain stored for future item visuals. Players can walk and turn locally. World accepts movement after world entry and acknowledgement of movement control. It keeps the latest finite absolute coordinates and facing reported by the client. While riding a platform, the character retains its last absolute location for the next login.
 
 ### Seeing other players
 
 Once both players have entered the same world on the local realm, they see each other when their positions are at most 128 world units apart. World measures straight-line distance in three dimensions, including across zone boundaries. Each client receives the other unit’s current position, facing, path and active movement state.
 
 While the pair is visible, World sends each player’s movement to the other. When their distance exceeds 160 units, both clients remove the other unit. The gap between the two distances keeps small movements near the boundary from repeatedly spawning and removing peers. Coming back within 128 units sends a fresh snapshot of the same live unit. Logging out or disconnecting removes the unit from its current viewers. Selecting the character again creates a new unit. The two visibility radii match [NexusTomorrow’s map defaults](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/MapSettings.cs).
+
+### Persistent NPC spawns
+
+World loads its realm's NPCs from MySQL at startup. Each `creature_template` identifies a build-16042 creature, display model, faction, level and health. Each `creature_spawn` gives one instance a home world, zone, position and facing. World assigns each instance a live unit ID from the same sequence as players. Each player sees an NPC appear within 128 units and disappear beyond 160 units in the same world.
+
+To install the local test spawn, run these commands from the project directory in the MySQL CLI, then restart World.
+
+```sql
+USE wildstar;
+SOURCE sql/schema.sql
+SOURCE sql/local_rowsdower.sql
+```
+
+The fixture places one level-one Rowsdower at `(149.397, -881.608, -417.391)` in realm 1, world 3460, zone 5966. It uses spawn ID 1. Reapplying it preserves the existing placement. The client supplies the localized name from Creature2 ID 27379 and renders Creature2DisplayInfo ID 21619. [Non-player unit packet](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Entity/Model/Server0262Union0Arm00.cs)
+
+The fixture enables wandering with a five-unit radius in `creature_spawn_wander`. World chooses short walks around the home point at two units per second and pauses for 1.5 seconds between them. The client interpolates each walk, including when a player comes into range partway through it. The path stays at the spawn's elevation. Choose an open, level spot when enabling wandering on another spawn. Spawns without a wander row stand still.
+
+### Stalker combat practice
+
+Run `SOURCE sql/schema.sql` and `SOURCE sql/local_training_target.sql` in the realm database, then restart World. The second fixture places a hostile **Target Dummy** in world 3460, zone 5966 at `(145.397, -881.608, -417.391)`. It can share the area with the friendly Rowsdower.
+
+A Stalker enters with faction-appropriate starter claws equipped in the primary weapon slot and tier-one **Shred** in the first action-bar slot. The stock HUD uses the equipped weapon to reveal the bar on a fresh character. Select the dummy, face it, and press the first ability key within 6.5 units. World applies 25 physical damage with a one-second cooldown. Nearby players receive the cast, damage and health updates. The dummy starts at 200 health, survives at one health, and returns to full health after five seconds without a hit. This first combat implementation uses fixed practice damage.
 
 ### Local chat
 

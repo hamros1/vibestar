@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from tempfile import TemporaryDirectory
 from xml.sax.saxutils import escape
 import sqlite3
+import math
 from concurrent.futures import ThreadPoolExecutor
 import os
 from uuid import UUID, uuid4
@@ -565,7 +566,15 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((unit_path(32), unit_path(3)), (unit, path))
         self.assertEqual((settings(42), settings(32)), (0, 100))
         self.assertEqual((control(32), control(1), control(32)), (unit, 1, unit))
-        self.assertEqual(state(32 + 16 * 64 + 5 * 32 + 3 + 16 + 32 + 14 + 16 + 32), 0)
+        self.assertEqual(state(32), int(cls == 5))
+        if cls == 5:
+            self.assertEqual((state(64), state(64), state(18), state(9), state(32), state(32)),
+                             ((1 << 32) | unit, 0, 81349 if faction == 167 else 81355, 0, 16, 1))
+            self.assertEqual(state(32+64+32+64+32+32+8+96+2*67+18+3+4+6+32), 0)
+            self.assertEqual(state(6), 0x31)
+        self.assertEqual(state(16 * 64 + 2 * 32), 0)
+        self.assertEqual(state(32), 0x100004 if cls == 5 else 0)
+        self.assertEqual(state(2 * 32 + 3 + 16 + 32 + 14 + 16 + 32), 0)
         self.assertEqual((state(32), state(16), state(32)), (3, 0, 0xffffffff))
         self.assertEqual(state(2 * 32 + 6 + 512 * 16 + 32 + 1 + 2 * 32), 0)
         self.assertEqual((paths(3), paths(128), paths(4), paths(32)), (path, 0, 1 << path, 0))
@@ -717,6 +726,133 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(b(0xbf, b"\x01", map_message=True)[0], 0x92)
             self.assertEqual(b(0xc0, map_message=True), (0x594, b"\x01"))
             fence(a)  # Logging out while hidden sends no second removal.
+
+    def test_persistent_creature_visibility(self):
+        seed = (ROOT / "sql/local_rowsdower.sql").read_text()
+        mysql(seed, self.database)
+        mysql(seed, self.database)
+        # Exercise visibility for a stationary spawn; the next test keeps wandering enabled.
+        mysql("DELETE FROM creature_spawn_wander WHERE spawn_id=1", self.database)
+        npc_position = (149.39694, -881.60797, -417.39142)
+        nearby = (145, -882, -417)
+        # Co-located spawns on another realm and in another world stay hidden.
+        mysql("""INSERT INTO creature_spawn (template_id,realm,world,zone,x,y,z,yaw)
+                 SELECT template_id,2,world,zone,x,y,z,yaw FROM creature_spawn WHERE id=1;
+                 INSERT INTO creature_spawn (template_id,realm,world,zone,x,y,z,yaw)
+                 SELECT template_id,realm,3461,zone,x,y,z,yaw FROM creature_spawn WHERE id=1;""",
+              self.database)
+        self.stop()
+        self.start()
+
+        def appeared(client, player_id):
+            opcode, body = client.receive()
+            self.assertEqual(opcode, 0x262)
+            bits = BitFields(body)
+            read = bits.read
+            unit = read(32)
+            self.assertNotIn(unit, (0, player_id))
+            self.assertEqual((read(6), read(18), read(8)), (0, 27379, 0))
+            self.assertEqual((read(8), read(5)), (0, 2))
+            self.assertEqual((read(5), read(2), read(32)), (0, 0, 100))
+            self.assertEqual((read(5), read(2), read(32)), (10, 0, 1))
+            self.assertEqual((read(32), read(5)), (0, 2))
+            self.assertEqual((read(5), read(96), read(1)), (2, float_bits(*npc_position), 0))
+            self.assertEqual((read(5), read(96), read(1)), (14, float_bits(-1.5707963, 0, 0), 0))
+            self.assertEqual((read(8+7+9+32), read(14), read(14)), (0, 368, 368))
+            self.assertEqual((read(32+64+9+14), read(17), read(15)), (0, 21619, 0))
+            self.assertLess(bits.size - bits.offset, 8)
+            return unit
+
+        def move(client, position, clock):
+            cmd = (2, float_bits(*position), 97)
+            client.send(0x637, movement(cmd, clock=clock), map_message=True)
+
+        with self.world_session() as client:
+            self.assertEqual(self.create(client, "Creature Scout")[0], 3)
+            record, = self.roster(client)[0]
+            player_id = self.assert_arrival(client, record)
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            client.send(0x635, struct.pack("<I", player_id), map_message=True)
+            move(client, nearby, 100)
+            npc_id = appeared(client, player_id)
+            move(client, (299, -882, -417), 200)  # 150 units, remains visible
+            move(client, (319, -882, -417), 300)
+            self.assertEqual(client.receive(), (0x355, struct.pack("<IB", npc_id, 0)))
+            move(client, (299, -882, -417), 400)  # still hidden
+            self.assertEqual(client(0xbf, b"\x01", map_message=True)[0], 0x92)
+            client.send(0xbf, b"\x00", map_message=True)
+            move(client, nearby, 500)
+            self.assertEqual(appeared(client, player_id), npc_id)
+            self.assertEqual(client(0xbf, b"\x01", map_message=True)[0], 0x92)
+
+        self.stop()
+        self.start()
+        with self.world_session() as client:
+            player_id = self.assert_arrival(client, record, position=nearby)
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            appeared(client, player_id)
+            self.assertEqual(client(0xbf, b"\x01", map_message=True)[0], 0x92)
+
+    def test_rowsdower_wanders(self):
+        mysql((ROOT / "sql/local_rowsdower.sql").read_text(), self.database)
+        home_query = "SELECT x,y,z,yaw FROM creature_spawn WHERE id=1"
+        saved = mysql(home_query, self.database)
+        home = tuple(map(float, saved.split()[:3]))
+        self.stop()
+        self.start()
+
+        def vector(bits):
+            return struct.unpack("<3f", bits.read(96).to_bytes(12, "little"))
+
+        def movement_header(client, npc):
+            opcode, body = client.receive()
+            self.assertEqual(opcode, 0x638)
+            bits = BitFields(body)
+            self.assertEqual(bits.read(32), npc)
+            clock = bits.read(32)
+            self.assertEqual((bits.read(1), bits.read(1), bits.read(5)), (0, 1, 4))
+            self.assertEqual((bits.read(5), bits.read(32)), (0, clock))
+            self.assertEqual(bits.read(5), 14)
+            yaw, _, _ = vector(bits)
+            self.assertEqual((bits.read(1), bits.read(5)), (0, 24))
+            return bits, clock, yaw
+
+        with self.world_session() as client:
+            self.assertEqual(self.create(client, "Wander Scout")[0], 3)
+            record, = self.roster(client)[0]
+            player = self.assert_arrival(client, record)
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            client.send(0x635, struct.pack("<I", player), map_message=True)
+            client.send(0x637, movement((2, float_bits(*home), 97)), map_message=True)
+            opcode, body = client.receive()
+            self.assertEqual(opcode, 0x262)
+            npc = BitFields(body).read(32)
+            self.assertNotEqual(npc, player)
+            client.peer.settimeout(8)
+            # The observer stands still for the entire walk and stop.
+            bits, clock, yaw = movement_header(client, npc)
+            self.assertEqual((bits.read(32), bits.read(5), bits.read(10)), (2, 3, 2))
+            self.assertEqual(bits.read(32), clock)
+            end = bits.read(32)
+            start_pos, destination = vector(bits), vector(bits)
+            self.assertEqual(bits.read(2+32+1), 0)
+            for point in (start_pos, destination):
+                self.assertAlmostEqual(point[1], home[1], places=3)
+                self.assertLessEqual(math.dist(point, home), 5.001)
+            distance = math.dist(start_pos, destination)
+            self.assertGreater(distance, 0)
+            self.assertAlmostEqual(end - clock, distance * 500, delta=2)
+            self.assertAlmostEqual(yaw, math.atan2(start_pos[0]-destination[0],
+                                                   start_pos[2]-destination[2]), places=3)
+            bits, stopped, _ = movement_header(client, npc)
+            self.assertGreaterEqual(stopped, end)
+            self.assertEqual((bits.read(32), bits.read(5)), (0, 2))
+            self.assertEqual(vector(bits), destination)
+            self.assertEqual(bits.read(1), 0)
+            bits, resumed, _ = movement_header(client, npc)
+            self.assertGreaterEqual(resumed - stopped, 1500)
+            self.assertEqual(bits.read(32), 2)
+        self.assertEqual(mysql(home_query, self.database), saved)
 
     def assert_chat_accepted(self, client, slot, name, unit, realm=REALM_NAME):
         op, body = client.receive()
@@ -903,6 +1039,110 @@ class AuthSmokeTest(unittest.TestCase):
                 send(reconnected, 14, alpha[1], "Back online")
                 self.assert_chat_accepted(reconnected, 14, alpha[1], new_sid, realm="")
                 self.assert_chat_received(a, "Back online", scout, new_sid, channel=6)
+
+    def test_stalker_training_combat(self):
+        seed = (ROOT / "sql/local_training_target.sql").read_text()
+        mysql(seed, self.database)
+        mysql(seed, self.database)
+        mysql("UPDATE creature_spawn SET x=30,y=-854,z=-557 WHERE id=2", self.database)
+        self.stop()
+        self.start()
+        self.create_account("observer@example.test", "observer password")
+
+        def ready(client):
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+
+        def cast(client, counter, target, slot=0):
+            client.send(0x9a, struct.pack("<IHIB", counter, slot, target, 1), map_message=True)
+
+        def rejected(client, counter, reason):
+            opcode, body = client.receive()
+            self.assertEqual(opcode, 0x7fc)
+            bits = BitFields(body)
+            self.assertEqual((bits.read(32), bits.read(18), bits.read(9)), (counter, 38765, reason))
+
+        def dummy_create(client):
+            opcode, body = client.receive()
+            self.assertEqual(opcode, 0x262)
+            bits = BitFields(body)
+            unit = bits.read(32)
+            self.assertEqual((bits.read(6), bits.read(18)), (0, 75108))
+            bits.read(8+8)
+            self.assertEqual((bits.read(5), bits.read(5), bits.read(2), bits.read(32)), (2, 0, 0, 200))
+            return unit
+
+        with self.world_session() as a, self.world_session("observer@example.test", "observer password") as b:
+            status, char_id = self.create(a, "Stalker Pilot")
+            self.assertEqual(status, 3)
+            mysql(f"UPDATE characters SET class=5 WHERE id={char_id}", self.database)
+            self.assertEqual(self.create(b, "Sector Scout")[0], 3)
+            attacker, observer = self.roster(a)[0][0], self.roster(b)[0][0]
+            aid = self.assert_arrival(a, attacker)
+            items = [a.receive() for _ in range(3)]
+            self.assertEqual([op for op, body in items], [0x111, 0x1a0, 0x19d])
+            inv, book, bar = [BitFields(body).read for op, body in items]
+            self.assertEqual((inv(64), inv(64), inv(18), inv(9), inv(32)), (aid, 0, 23148, 4, 0))
+            self.assertEqual((book(32), book(18), book(4), book(3)), (1, 23148, 1, 0))
+            self.assertEqual((bar(3), bar(2), bar(6), bar(6), bar(4), bar(9), bar(32), bar(32)),
+                             (0, 1, 1, 1, 4, 4, 0, 23148))
+            ready(a)
+            target = dummy_create(a)
+            bid = self.assert_arrival(b, observer)
+            ready(b)
+            self.assert_peer_appears(a, bid, observer)
+            self.assert_peer_appears(b, aid, attacker)
+            self.assertEqual(dummy_create(b), target)
+            cast(b, 1, target)
+            rejected(b, 1, 4)  # observer's class has no Shred
+            cast(a, 2, bid)
+            rejected(a, 2, 0x5b)
+            cast(a, 3, target, 1)
+            rejected(a, 3, 20)
+
+            a.send(0x185, struct.pack("<I", target), map_message=True)
+            a.send(0x185, bytes(4))
+            cast(a, 4, 0)
+            rejected(a, 4, 0x5b)
+            a.send(0x185, struct.pack("<I", target))
+            cast(a, 4, 0)
+            opcode, body = a.receive()
+            self.assertEqual(opcode, 0x7fd)
+            client_id, cast_id, confirmed_target = struct.unpack_from("<III", body)
+            self.assertEqual((client_id, confirmed_target), (4, target))
+            hit = [a.receive() for _ in range(5)]
+            self.assertEqual([b.receive() for _ in range(5)], hit)
+            self.assertEqual([op for op, body in hit], [0x7ff, 0x7f4, 0x247, 0x937, 0x7fe])
+            self.assertEqual(hit[3][1], struct.pack("<IIB", target, 175, 0))
+            self.assertEqual(hit[4][1], struct.pack("<I", cast_id))
+            damage = BitFields(hit[2][1]).read
+            self.assertEqual((damage(6), damage(32), damage(32)), (3, 25, 25))
+            damage(4*32+3+3+8)
+            self.assertEqual((damage(32), damage(32), damage(18), damage(4)), (aid, target, 38765, 2))
+            self.assertEqual(a.receive()[0], 0x804)
+            cast(a, 5, target)
+            rejected(a, 5, 15)
+
+            a.send(0x635, struct.pack("<I", aid), map_message=True)
+            a.send(0x637, movement((2, float_bits(80, -854, -557), 97)), map_message=True)
+            self.assertEqual(b.receive()[0], 0x638)
+            cast(a, 6, target)
+            rejected(a, 6, 0x69)
+            a.send(0x637, movement((2, float_bits(33, -854, -557), 97),
+                                   (14, float_bits(-1.57, 0, 0), 97), clock=1100), map_message=True)
+            self.assertEqual(b.receive()[0], 0x638)
+            cast(a, 7, target)
+            rejected(a, 7, 0x65)
+            a.peer.settimeout(8)
+            recovery = (0x937, struct.pack("<IIB", target, 200, 0))
+            self.assertEqual(a.receive(), recovery)
+            self.assertEqual(b.receive(), recovery)
+            # Default continuous-cast mode sends button transitions without a client cast ID.
+            a.send(0x637, movement((14, float_bits(1.57, 0, 0), 97), clock=1200), map_message=True)
+            self.assertEqual(b.receive()[0], 0x638)
+            a.send(0x4db, struct.pack("<HIB", 0, target, 0), map_message=True)
+            a.send(0x4db, struct.pack("<HIB", 0, target, 1), map_message=True)
+            self.assertEqual(a.receive()[0], 0x7ff)
+            self.assertEqual(b.receive()[0], 0x7ff)
 
     def test_world_entry(self):
         with self.world_session() as client:

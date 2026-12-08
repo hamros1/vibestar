@@ -48,3 +48,37 @@ CREATE TABLE IF NOT EXISTS character_locations (
     yaw DOUBLE NOT NULL,
     FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS creature_template (
+    id INT UNSIGNED PRIMARY KEY,
+    creature_id INT UNSIGNED NOT NULL CHECK (creature_id BETWEEN 1 AND 262143),
+    display_id INT UNSIGNED NOT NULL CHECK (display_id BETWEEN 1 AND 131071),
+    faction SMALLINT UNSIGNED NOT NULL CHECK (faction < 16384),
+    level SMALLINT UNSIGNED NOT NULL CHECK (level > 0),
+    health INT UNSIGNED NOT NULL CHECK (health > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS creature_spawn (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    template_id INT UNSIGNED NOT NULL,
+    realm SMALLINT UNSIGNED NOT NULL,
+    world SMALLINT UNSIGNED NOT NULL CHECK (world BETWEEN 1 AND 32767),
+    zone SMALLINT UNSIGNED NOT NULL CHECK (zone < 32768),
+    x DOUBLE NOT NULL,
+    y DOUBLE NOT NULL,
+    z DOUBLE NOT NULL,
+    yaw DOUBLE NOT NULL,
+    KEY realm_world (realm, world),
+    FOREIGN KEY (template_id) REFERENCES creature_template(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS creature_spawn_wander (
+    spawn_id INT UNSIGNED PRIMARY KEY,
+    radius DECIMAL(6,2) UNSIGNED NOT NULL CHECK (radius > 0),
+    FOREIGN KEY (spawn_id) REFERENCES creature_spawn(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS creature_training_target (
+    template_id INT UNSIGNED PRIMARY KEY,
+    FOREIGN KEY (template_id) REFERENCES creature_template(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
