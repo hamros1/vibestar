@@ -1,0 +1,32 @@
+{
+    "name": "wildstar",
+    "description": "A standalone WildStar server emulator in D",
+    "targetType": "executable",
+    "targetPath": "bin",
+    "sourcePaths": [],
+    "importPaths": ["source"],
+    "configurations": [
+        {
+            "name": "authserver",
+            "targetName": "wildstar-auth",
+            "mainSourceFile": "source/wildstar/auth/main.d",
+            "sourcePaths": ["source/wildstar/auth"],
+            "dflags": ["-i=wildstar"],
+            "libs-linux": [":libcrypto.so.3", ":libxml2.so.2"]
+        },
+        {
+            "name": "worldserver",
+            "targetName": "wildstar-world",
+            "mainSourceFile": "source/wildstar/world/main.d",
+            "sourcePaths": ["source/wildstar/world"],
+            "dflags": ["-i=wildstar"]
+        },
+        {
+            "name": "unittest",
+            "targetType": "library",
+            "sourcePaths": ["source"],
+            "excludedSourceFiles": ["source/wildstar/auth/main.d", "source/wildstar/world/main.d"],
+            "libs-linux": [":libcrypto.so.3", ":libxml2.so.2"]
+        }
+    ]
+}

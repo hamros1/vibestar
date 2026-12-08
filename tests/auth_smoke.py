@@ -1,0 +1,1096 @@
+"""Exercise the split servers using MySQL and an independent Python socket client."""
+
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+from xml.sax.saxutils import escape
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+import os
+from uuid import UUID, uuid4
+from sts_client import StsClient, answer, rc4, unpack_blobs
+from io import BytesIO
+from pathlib import Path
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+AUTH = ROOT / "bin" / "wildstar-auth"
+WORLD = ROOT / "bin" / "wildstar-world"
+
+
+def mysql(sql, database=None):
+    cmd = ["mysql", "--no-defaults", "--batch", "--skip-column-names", "--default-character-set=utf8mb4",
+           "--user", os.environ.get("WILDSTAR_DB_USER", "wildstar")]
+    if os.environ.get("WILDSTAR_DB_SOCKET"):
+        cmd += ["--protocol=socket", "--socket", os.environ["WILDSTAR_DB_SOCKET"]]
+    else:
+        cmd += ["--protocol=tcp", "--host", os.environ.get("WILDSTAR_DB_HOST", "127.0.0.1"),
+                "--port", os.environ.get("WILDSTAR_DB_PORT", "3306")]
+    if database:
+        cmd += ["--database", database]
+    return subprocess.run(cmd, input=sql, text=True, stdout=subprocess.PIPE, check=True,
+                          env={**os.environ, "MYSQL_PWD": os.environ.get("WILDSTAR_DB_PASSWORD", "")}).stdout
+
+
+# Hand-encoded from the build 16042 layout. The five-bit connection type
+# shares a byte with the low bits of the auth message.
+GREETING = bytes.fromhex("""
+    35 00 00 00 03 00 aa 3e 00 00 00 00 00 00 00 00
+    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    03 14 33 2f 01 00 00 00 00 00 00 00 00 00 00 00
+    00 00 00 00 00
+""")
+
+
+ACCOUNT = "pilot@example.test"
+PASSWORD = "local-test-password"
+
+
+BUILD_KEY = 0xd283f5b34a8dc685
+REALM_NAME = "Local Näxus"
+START_POSITION = (29.1286, -853.8716, -560.188)
+START_YAW = -2.751458
+
+
+def float_bits(*values):
+    return int.from_bytes(struct.pack(f"<{len(values)}f", *values), "little")
+
+
+def envelope(data, encrypt=True, key=BUILD_KEY):
+    # The binary login cipher restarts with each inner frame.
+    multiplier = 0xaa7f8ea9
+    mask = (1 << 64) - 1
+    seed = 0x718da9074f2deb91
+    word = (seed + key) * multiplier & mask
+    table = bytearray()
+    for _ in range(16):
+        table.extend(struct.pack("<Q", word))
+        seed = (seed + word) * multiplier & mask
+        word = (key + word) * multiplier & mask
+    state = bytearray(struct.pack("<Q", seed))
+    result = bytearray()
+    for i, plain in enumerate(data):
+        lane = i % 8
+        block = (0xaa7f8eaa * len(data) + i // 8) % 16
+        result.append(plain ^ state[lane] ^ table[8 * block + lane])
+        state[lane] = result[-1] if encrypt else plain
+    return bytes(result)
+
+
+def login_packet(name, token, build):
+    wide = (name + "\0").encode("utf-16le")
+    body = struct.pack("<IQH", build, 0, len(wide) // 2) + wide + bytes(16) + token.bytes_le
+    body += bytes(16 + 3 + 24 + 1 + 40)  # Empty hardware strings, all numeric fields zero.
+    return client_frame(0x592, body)
+
+
+def client_frame(opcode, body=b"", key=BUILD_KEY):
+    inner = struct.pack("<I", len(body) + 6) + envelope(struct.pack("<H", opcode) + body, key=key)
+    return struct.pack("<IH", len(inner) + 6, 0x244) + inner
+
+
+def read_envelope(stream, outer_opcode, key=BUILD_KEY):
+    size, outer, inner = struct.unpack("<IHI", stream.read(10))
+    if outer != outer_opcode or size != inner + 6 or not 6 <= inner <= 65530:
+        raise ValueError("invalid server envelope")
+    data = envelope(stream.read(inner - 4), False, key)
+    return struct.unpack_from("<H", data)[0], data[2:]
+
+
+def world_key(ticket):
+    value = 0x718da9074f2deb91
+    for b in ticket:
+        value = (value + b) * 0xaa7f8ea9 % (1 << 64)
+    return (value + BUILD_KEY) * 0xaa7f8ea9 % (1 << 64)
+
+
+def wide(name):
+    data = name.encode("utf-16le")
+    if len(data) < 256:
+        return bytes([len(data)]) + data
+    return struct.pack("<H", len(data) | 1) + data
+
+
+def world_hello(account_id, ticket, name):
+    return client_frame(0x58f, struct.pack("<I16sQ", account_id, ticket, 0)
+                        + wide(name) + struct.pack("<I", 3))
+
+
+class BitFields:
+    def __init__(self, data=b""):
+        self.value = int.from_bytes(data, "little")
+        self.offset = 0
+        self.size = len(data) * 8
+
+    def read(self, width):
+        if self.offset + width > self.size:
+            raise EOFError("truncated bit field")
+        result = (self.value >> self.offset) & ((1 << width) - 1)
+        self.offset += width
+        return result
+
+    def write(self, value, width):
+        self.value |= value << self.offset
+        self.offset += width
+
+    def bytes(self):
+        return self.value.to_bytes((self.offset + 7) // 8, "little")
+
+    def read_wide(self):
+        size = 2 * self.read(15 if self.read(1) else 7)
+        return self.read(8 * size).to_bytes(size, "little").decode("utf-16le")
+
+
+def movement(*commands, clock=1000):
+    # Each tuple contains a five-bit command type, its payload bits, and their width.
+    batch = BitFields()
+    batch.write(clock, 32)
+    batch.write(len(commands) + 1, 32)
+    batch.write(0, 5)  # SetTime
+    batch.write((clock + 200) & 0xffffffff, 32)
+    for kind, value, width in commands:
+        batch.write(kind, 5)
+        batch.write(value, width)
+    return batch.bytes()
+
+
+class WorldClient:
+    def __init__(self, peer, stream, key):
+        self.peer, self.stream, self.key = peer, stream, key
+
+    def send(self, opcode, body=b"", *, nested=False, map_message=False):
+        if nested or map_message:
+            body = struct.pack("<IH", len(body) + 6, opcode) + body
+            opcode = 0x25c
+            if map_message:
+                body = b"\x03" + body
+                opcode = 0x38c
+        self.peer.sendall(client_frame(opcode, body, self.key))
+
+    def receive(self):
+        return read_envelope(self.stream, 0x3dc, self.key)
+
+    def __call__(self, opcode, body=b"", **options):
+        self.send(opcode, body, **options)
+        return self.receive()
+
+
+class AuthSmokeTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.database = "wildstar_test_" + uuid4().hex
+        mysql(f"CREATE DATABASE {self.database} CHARACTER SET utf8mb4")
+        self.addCleanup(mysql, f"DROP DATABASE {self.database}")
+        mysql((ROOT / "sql/schema.sql").read_text(), self.database)
+        self.processes = []
+        self.addCleanup(self.stop)
+        self.start()
+        self.ids = {}
+        self.create_account(ACCOUNT, PASSWORD)
+
+    def provision(self, account, password):
+        return subprocess.run([AUTH, "--create-account", account], text=True, capture_output=True,
+                              env={**os.environ, "WILDSTAR_DB_NAME": self.database, "WILDSTAR_PASSWORD": password})
+
+    def create_account(self, account, password):
+        result = self.provision(account, password)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.ids[account.lower()] = int(result.stdout.split()[-1])
+
+    def launch(self, args, fields, **env):
+        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   env={**os.environ, "WILDSTAR_DB_NAME": self.database, **env})
+        self.processes.append(process)
+        if not select.select([process.stdout], [], [], 5)[0]:
+            raise TimeoutError("startup timed out")
+        for field in fields:
+            line = process.stdout.readline()
+            match = re.search(r"127\.0\.0\.1:(\d+)", line)
+            if not match:
+                raise RuntimeError(f"{args[0]} startup failed: {line} {process.stderr.readline()}")
+            setattr(self, field, ("127.0.0.1", int(match[1])))
+        return process
+
+    def start(self, creation_table=None):
+        args = [WORLD, "--world-port", "0", "--realm-name", REALM_NAME]
+        if creation_table:
+            args.extend(["--creation-table", creation_table])
+        self.launch(args, ["world"])
+        self.start_auth()
+
+    def start_auth(self):
+        self.auth_process = self.launch([AUTH, "--port", "0", "--sts-port", "0",
+                                         "--world-port", str(self.world[1]), "--realm-name", REALM_NAME],
+                                        ["auth", "sts"])
+
+    def stop(self):
+        while self.processes:
+            process = self.processes.pop()
+            process.terminate()
+            process.communicate(timeout=5)
+
+    def binary_exchange(self, parts):
+        with socket.create_connection(self.auth, timeout=3) as peer, peer.makefile("rb") as stream:
+            self.assertEqual(stream.read(len(GREETING)), GREETING)
+            for part in parts:
+                peer.sendall(part)
+            peer.shutdown(socket.SHUT_WR)
+            return stream.read()
+
+    def redeem(self, token, name=ACCOUNT, build=16042):
+        packet = login_packet(name, token, build)
+        response = self.binary_exchange([packet[:2], packet[2:7], packet[7:]])
+        stream = BytesIO(response)
+        opcode, body = read_envelope(stream, 0x76)
+        if opcode == 0x591:
+            self.assertEqual(body, bytes(4))
+            self.read_handoff(stream, name)
+            self.assertEqual(stream.read(), b"")
+            return 0
+        self.assertEqual(opcode, 0x63d)
+        self.assertEqual(stream.read(), b"")
+        self.assertEqual(body[4:], bytes(8))
+        return struct.unpack_from("<I", body)[0]
+
+    def read_handoff(self, stream, account=ACCOUNT):
+        self.assertEqual(read_envelope(stream, 0x76), (0x763, bytes(4)))
+        opcode, body = read_envelope(stream, 0x76)
+        self.assertEqual(opcode, 0x3db)
+        ip, port, ticket, account_id = struct.unpack_from("<IH16sI", body)
+        self.assertEqual(body[26:], wide(REALM_NAME) + bytes(7))
+        endpoint = socket.inet_ntoa(ip.to_bytes(4, "big")), port
+        self.assertEqual(endpoint, self.world)
+        self.assertEqual(account_id, self.ids[account.lower()])
+        return endpoint, account_id, ticket
+
+    def start_login(self, client, account=ACCOUNT, expected_status=200):
+        connect = client.request("/Sts/Connect", "<Connect><ConnType>400</ConnType></Connect>")
+        start = client.request("/Auth/LoginStart", f"<Request><LoginName>{escape(account)}</LoginName></Request>")
+        client.socket.sendall(connect[:7])
+        client.socket.sendall(connect[7:] + start)
+        status, reply = client.reply(2)
+        self.assertEqual(status, expected_status)
+        if status == 200:
+            return unpack_blobs(reply)
+        self.assertEqual(reply.get("code"), "3002")
+
+    def test_bad_frames(self):
+        for packet in [struct.pack("<IH", 5, 0x592), struct.pack("<IH", 65537, 0x592),
+                       struct.pack("<IH", 12, 0x592) + bytes(1), struct.pack("<IHI", 10, 0, 16042)]:
+            self.assertEqual(self.binary_exchange([packet]), b"")
+
+    def test_login_required(self):
+        with socket.create_connection(self.sts, timeout=3) as peer:
+            client = StsClient(peer)
+            client.send("/Auth/RequestGameToken")
+            status, error = client.reply(1)
+            self.assertEqual((status, error.get("code")), (400, "3002"))
+
+    def test_wrong_password(self):
+        with socket.create_connection(self.sts, timeout=5) as peer:
+            client = StsClient(peer)
+            salt, server = self.start_login(client)
+            proof, _, _ = answer(ACCOUNT, "wrong", salt, server)
+            client.send("/Auth/KeyData", f"<Request><KeyData>{proof}</KeyData></Request>")
+            self.assertEqual(client.reply(3)[0], 400)
+
+    def login_token(self, account=ACCOUNT, password=PASSWORD):
+        with socket.create_connection(self.sts, timeout=5) as peer:
+            client = StsClient(peer)
+            salt, server = self.start_login(client, account)
+            proof, expected, key = answer(account.lower(), password, salt, server)
+            message = client.request("/Auth/KeyData", f"<Request><KeyData>{proof}</KeyData></Request>")
+            client.send_key = rc4(key)
+            peer.sendall(message + client.request("/Auth/LoginFinish"))
+            status, reply = client.reply(3)
+            self.assertEqual(status, 200)
+            self.assertEqual(unpack_blobs(reply), [expected])
+            client.receive_key = rc4(key)
+            status, finish = client.reply(4)
+            self.assertEqual((status, finish.findtext("UserName")), (200, account.lower()))
+            account_id = self.ids[account.lower()]
+            self.assertEqual(finish.findtext("UserId"), f"{account_id:08x}-0000-0000-0000-000000000000")
+            client.send("/GameAccount/ListMyAccounts")
+            game_account = client.reply(5)[1].find("GameAccount")
+            self.assertEqual(game_account.findtext("Alias"), account.lower())
+            self.assertEqual(game_account.findtext("GameAccountId"), str(account_id))
+            client.send("/Auth/RequestGameToken")
+            token = UUID(client.reply(6)[1].findtext("Token"))
+
+            return token
+
+    def test_concurrent_player_accounts(self):
+        other, password = "Copilot&Nav@example.test", "another password"
+        self.create_account(other, password)
+        self.assertNotEqual(self.ids[ACCOUNT], self.ids[other.lower()])
+        self.assertNotEqual(self.provision(other.upper(), PASSWORD).returncode, 0)
+        with socket.create_connection(self.sts, timeout=5) as peer:
+            self.start_login(StsClient(peer), "missing@example.test", expected_status=400)
+        with socket.create_connection(self.sts, timeout=5) as peer:
+            client = StsClient(peer)
+            salt, server = self.start_login(client, other)
+            proof, _, _ = answer(other.lower(), PASSWORD, salt, server)
+            client.send("/Auth/KeyData", f"<Request><KeyData>{proof}</KeyData></Request>")
+            self.assertEqual(client.reply(3)[0], 400)
+
+        with ThreadPoolExecutor(2) as pool:
+            pilot = pool.submit(self.login_token, ACCOUNT.upper(), PASSWORD)
+            copilot = pool.submit(self.login_token, other, password)
+            first, second = pilot.result(), copilot.result()
+        self.assertEqual(self.redeem(first, name=other), 16)
+        with self.world_session(token=first) as a, self.world_session(other, token=second) as b:
+            result, pilot_id = self.create(a, "First Pilot")
+            self.assertEqual(result, 3)
+            self.assertEqual(self.roster(b)[0], [])
+            self.assertEqual(b(0x7dd, struct.pack("<Q", pilot_id)), (0x162, bytes([2])))
+            self.assertEqual(self.create(b, "Other Pilot")[0], 3)
+            self.assertEqual([row[1] for row in self.roster(a)[0]], ["First Pilot"])
+
+    def test_token_handoff(self):
+        token = self.login_token()
+        self.assertEqual(self.redeem(uuid4()), 16)
+        self.assertEqual(self.redeem(token, "someone@example.test"), 16)
+        self.assertEqual(self.redeem(token, build=16041), 19)
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(pool.map(self.redeem, [token, token])), [0, 16])
+        self.assertEqual(self.redeem(token), 16)
+
+
+    def world_greeting(self, stream):
+        opcode, body = read_envelope(stream, 0x3dc)
+        self.assertEqual(opcode, 3)
+        expected = bytearray(GREETING[6:])
+        struct.pack_into("<II", expected, 4, 1, 21)
+        expected[26] |= 8  # world connection type 11
+        self.assertEqual(body, expected)
+
+    def test_realm_selection(self):
+        token = self.login_token()
+        ping = struct.pack("<IHB", 7, 0, 13)
+        pong = struct.pack("<IHB", 7, 1, 13)
+        with socket.create_connection(self.auth, timeout=3) as auth, auth.makefile("rb") as login:
+            self.assertEqual(login.read(len(GREETING)), GREETING)
+            auth.sendall(ping + login_packet(ACCOUNT, token, 16042))
+            self.assertEqual(login.read(7), pong)
+            self.assertEqual(read_envelope(login, 0x76), (0x591, bytes(4)))
+            endpoint, account_id, ticket = self.read_handoff(login)
+            auth.sendall(ping)
+            self.assertEqual(login.read(7), pong)
+            key = world_key(ticket)
+
+            def refused(frame):
+                with socket.create_connection(endpoint, timeout=3) as peer, peer.makefile("rb") as stream:
+                    self.world_greeting(stream)
+                    peer.sendall(frame)
+                    self.assertEqual(stream.read(1), b"")
+
+            refused(client_frame(0x7a4))
+            refused(struct.pack("<IH", 6, 0))  # transport ping missing its index
+            refused(world_hello(account_id, token.bytes_le, ACCOUNT))
+            refused(world_hello(account_id, ticket, "other@example.test"))
+            refused(world_hello(account_id + 1, ticket, ACCOUNT))
+            hello = world_hello(account_id, ticket, ACCOUNT.upper())
+            with socket.create_connection(endpoint, timeout=3) as peer, peer.makefile("rb") as stream:
+                self.world_greeting(stream)
+                # The next frame is already encrypted with the world-session key.
+                peer.sendall(ping + hello[:5])
+                self.assertEqual(stream.read(7), pong)
+                peer.sendall(hello[5:] + ping + client_frame(0x7a4, key=key))
+                self.assert_slots(stream, key)
+                self.assertEqual(stream.read(7), pong)
+                opcode, realms = read_envelope(stream, 0x3dc, key)
+                self.assertEqual(opcode, 0x761)
+                self.assertEqual(struct.unpack_from("<QII", realms), (0, 1, 1))
+                name = wide(REALM_NAME)
+                self.assertEqual(realms[16:16+len(name)], name)
+                details = realms[16+len(name):]
+                # Flags, PvE/up/low bit fields, reserved fields, realm summary.
+                self.assertEqual(details[:29], bytes(8) + b"\x10" + bytes(20))
+                self.assertEqual(details[29:], b"\x01" + bytes(26))
+                refused(hello)  # consumed even while the original world socket is live
+
+                peer.sendall(client_frame(0x25c, struct.pack("<IH", 6, 0x241), key)
+                             + client_frame(0x7df, struct.pack("<I", 1), key)
+                             + client_frame(0x7e0, key=key))
+                opcode, roster = read_envelope(stream, 0x3dc, key)
+                self.assertEqual(opcode, 0x117)
+                self.assertGreater(struct.unpack_from("<Q", roster)[0], 116444736000000000)
+                self.assertEqual(self.parse_roster(roster), ([], [1], 2))
+                peer.sendall(client_frame(0x7df, struct.pack("<I", 2), key))
+                self.assertEqual(stream.read(1), b"")
+
+
+    def assert_slots(self, stream, key):
+        self.assertEqual(read_envelope(stream, 0x3dc, key), (0x968, struct.pack("<III", 1, 12, 2)))
+
+    def world_ticket(self, account=ACCOUNT, password=PASSWORD, token=None):
+        token = token or self.login_token(account, password)
+        frames = self.binary_exchange([login_packet(account, token, 16042)])
+        login = BytesIO(frames)
+        self.assertEqual(read_envelope(login, 0x76), (0x591, bytes(4)))
+        return self.read_handoff(login, account)
+
+    @contextmanager
+    def world_session(self, account=ACCOUNT, password=PASSWORD, token=None):
+        endpoint, account_id, ticket = self.world_ticket(account, password, token)
+        key = world_key(ticket)
+        with socket.create_connection(endpoint, timeout=3) as peer, peer.makefile("rb") as stream:
+            self.world_greeting(stream)
+            peer.sendall(world_hello(account_id, ticket, account))
+            self.assert_slots(stream, key)
+
+            yield WorldClient(peer, stream, key)
+
+    def parse_roster(self, data, locations=None):
+        read = BitFields(data).read
+        self.assertGreater(read(64), 116444736000000000)
+        records = []
+        for _ in range(read(32)):
+            char_id = read(64)
+            name_len = read(15 if read(1) else 7)
+            name = b"".join(struct.pack("<H", read(16)) for _ in range(name_len)).decode("utf-16le")
+            sex, race, cls, faction, level = [read(n) for n in (2, 5, 5, 32, 32)]
+            self.assertEqual((read(32), read(32)), (0, 0))  # item visual lists
+            pos, yaw, zone = (locations or {}).get(char_id, (START_POSITION, START_YAW, 0))
+            self.assertEqual((read(15), read(15), read(14)), (3460, zone, 1))
+            self.assertEqual(read(160), float_bits(*pos, yaw, 0))
+            path = read(3)
+            self.assertEqual(read(2 + 32 + 4), 0)  # status flags, costume mask, costume count
+            bones = [read(32) for _ in range(read(32))]
+            self.assertEqual(read(32), 0)
+            records.append((char_id, name, sex, race, cls, faction, level, path, bones))
+        offered = [read(32) for _ in range(read(32))]
+        self.assertEqual(read(32), 0)
+        self.assertEqual(read(14), 1)
+        self.assertEqual(read(14 + 64 + 32 + 32), 0)
+        slots = read(32)
+        self.assertEqual(read(32), len(records))
+        self.assertEqual(read(15), 0)
+        return records, offered, slots
+
+    def roster(self, exchange, locations=None):
+        opcode, body = exchange(0x7e0)
+        self.assertEqual(opcode, 0x117)
+        return self.parse_roster(body, locations)
+
+    def create(self, exchange, name, creation_id=1, path=2, bones=()):
+        payload = bytearray(struct.pack("<I", creation_id) + wide(name))
+        tail = BitFields()
+        tail.write(path, 3)
+        tail.write(2, 32)
+        for value in (8, 10, 5, 9):  # look IDs, then their values
+            tail.write(value, 32)
+        tail.write(len(bones), 32)
+        for bits in bones:
+            tail.write(bits, 32)
+        payload += tail.bytes()
+        opcode, body = exchange(0x25b, payload, nested=True)
+        self.assertEqual(opcode, 0xdc)
+        char_id, world, result = struct.unpack("<QIB", body)
+        self.assertEqual(world, 0)
+        if result != 3:
+            self.assertEqual(char_id, 0)
+        return result, char_id
+
+    def test_creation_catalog_and_concurrency(self):
+        # A synthetic build-16042 header and records, with one option requiring
+        # currency. Only the free level-one row should be accepted and advertised.
+        table = self.directory / "CharacterCreation.tbl"
+        row = [0] * 28
+        row[:5] = [41, 4, 3, 1, 167]
+        row[22] = 1
+        paid = row.copy()
+        paid[0], paid[26] = 42, 100
+        fields = bytes(28 * 24)
+        header = struct.pack("<II11Q", 0x4454424c, 1, 0, 0, 112, 28, 0, 2, 224, len(fields), 0, 0, 0)
+        table.write_bytes(header + fields + struct.pack("<56I", *(row + paid)))
+        self.stop()
+        self.start(creation_table=table)
+        with self.world_session() as first, self.world_session() as second:
+            self.assertEqual(self.roster(first), ([], [41], 2))
+            self.assertEqual(self.create(first, "Racer One", creation_id=42), (1, 0))
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(lambda session: self.create(session, "Racer One", creation_id=41),
+                                        (first, second)))
+            self.assertEqual(sorted(status for status, _ in results), [3, 6])
+            char_id = next(char_id for status, char_id in results if status == 3)
+            expected = (char_id, "Racer One", 1, 3, 4, 167, 1, 2, [])
+            self.assertEqual(self.roster(first), ([expected], [41], 1))
+            self.assertEqual(self.roster(second), ([expected], [41], 1))
+        self.stop()
+        self.start()  # The roster uses the saved template even after a catalog change.
+        with self.world_session() as session:
+            self.assertEqual(self.roster(session), ([expected], [1], 1))
+
+    def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=()):
+        char_id, name, sex, race, cls, faction, level, path, bones = record
+        unit = entity(32)
+        self.assertGreater(unit, 0)
+        self.assertEqual((entity(6), entity(64), entity(14)), (20, char_id, 1))
+        self.assertEqual(entity(8), len(name) * 2)
+        self.assertEqual(entity(len(name) * 16), int.from_bytes(name.encode("utf-16le"), "little"))
+        self.assertEqual((entity(5), entity(5), entity(2)), (race, cls, sex))
+        self.assertEqual(entity(64 + 8 + 8 + 4 + 5), 0)  # no group or guilds
+        self.assertEqual([entity(32) for _ in range(entity(6))], bones[:63])
+        self.assertEqual(entity(3 + 8 + 14 + 8), 0)
+        self.assertEqual(entity(5), 2)
+        self.assertEqual((entity(5), entity(2), entity(32)), (0, 0, 1000))
+        self.assertEqual((entity(5), entity(2), entity(32)), (10, 0, level))
+        self.assertEqual((entity(32), entity(5)), (sender_time, 2 + len(motion)))
+        self.assertEqual((entity(5), entity(96), entity(1)), (2, float_bits(*position), 0))
+        self.assertEqual((entity(5), entity(96), entity(1)), (14, float_bits(yaw, 0, 0), 0))
+        for kind, value, width in motion:
+            self.assertEqual((entity(5), entity(width)), (kind, value))
+        self.assertEqual(entity(8 + 7 + 9 + 32), 0)
+        self.assertEqual((entity(14), entity(14)), (faction, faction))
+        return unit
+
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460):
+        char_id, name, sex, race, cls, faction, level, path, bones = record
+        client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
+        opcodes, bodies = zip(*(client.receive() for _ in range(8)))
+        self.assertEqual(opcodes, (0xad, 0x262, 0x19b, 0x8b8, 0xf1, 0x636, 0x25e, 0x6bc))
+        enter, entity, owner, unit_path, settings, control, state, paths = [BitFields(b).read for b in bodies]
+        self.assertEqual((enter(15), enter(96), enter(64)), (world, float_bits(*position), 0))
+        unit = self.assert_unit_create(entity, record, position, yaw)
+        self.assertEqual((owner(32), owner(32)), (unit, 0))
+        self.assertEqual((unit_path(32), unit_path(3)), (unit, path))
+        self.assertEqual((settings(42), settings(32)), (0, 100))
+        self.assertEqual((control(32), control(1), control(32)), (unit, 1, unit))
+        self.assertEqual(state(32 + 16 * 64 + 5 * 32 + 3 + 16 + 32 + 14 + 16 + 32), 0)
+        self.assertEqual((state(32), state(16), state(32)), (3, 0, 0xffffffff))
+        self.assertEqual(state(2 * 32 + 6 + 512 * 16 + 32 + 1 + 2 * 32), 0)
+        self.assertEqual((paths(3), paths(128), paths(4), paths(32)), (path, 0, 1 << path, 0))
+        return unit
+
+    def assert_peer_appears(self, client, unit, record, position=START_POSITION, yaw=START_YAW,
+                            sender_time=0, motion=()):
+        opcode, body = client.receive()
+        self.assertEqual(opcode, 0x262)
+        self.assertEqual(self.assert_unit_create(BitFields(body).read, record, position, yaw,
+                                                 sender_time, motion), unit)
+        self.assertEqual(client.receive(), (0x8b8, struct.pack("<IB", unit, record[7])))
+
+    def assert_peer_moves(self, client, unit, clock, reset, commands):
+        opcode, body = client.receive()
+        self.assertEqual(opcode, 0x638)
+        bits = BitFields(body)
+        self.assertEqual((bits.read(32), bits.read(32), bits.read(1), bits.read(1), bits.read(5)),
+                         (unit, clock, reset, 0, len(commands)))
+        for kind, value, width in commands:
+            self.assertEqual((bits.read(5), bits.read(width)), (kind, value))
+        self.assertLess(bits.size - bits.offset, 8)
+
+    def test_multiplayer_visibility(self):
+        other, password = "observer@example.test", "observer password"
+        self.create_account(other, password)
+        with self.world_session() as a, self.world_session(other, password) as b:
+            self.assertEqual(self.create(a, "Alpha Pilot", path=3)[0], 3)
+            self.assertEqual(self.create(b, "Bravo Pilot", path=1, bones=[0x3f800000])[0], 3)
+            alpha = self.roster(a)[0][0]
+            bravo = self.roster(b)[0][0]
+            aid = self.assert_arrival(a, alpha)
+            bid = self.assert_arrival(b, bravo)
+            self.assertEqual(a(0xf2, bytes(2), map_message=True), (0x61, b""))
+            a.send(0x635, struct.pack("<I", aid), map_message=True)
+            position, yaw = (31.25, -850.5, -550), 0.875
+            velocity = (8, 0x1234, 49)
+            commands = [(2, float_bits(*position), 97), (14, float_bits(yaw, 0, 0), 97), velocity]
+            a.send(0x637, movement(*commands), map_message=True)
+            # Fence Alpha's movement before Bravo finishes loading. Cancel keeps Alpha visible.
+            self.assertEqual(a(0xbf, b"\x01", map_message=True)[0], 0x92)
+            a.send(0xbf, b"\x00", map_message=True)
+            self.assertEqual(b(0xf2, bytes(2), map_message=True), (0x61, b""))
+            self.assert_peer_appears(b, aid, alpha, position, yaw, 1000, [velocity])
+            self.assert_peer_appears(a, bid, bravo)
+
+            # Bravo is visible but has not acknowledged movement control.
+            b.send(0x637, movement((24, 8, 32)), map_message=True)
+            b.send(0x635, struct.pack("<I", bid), map_message=True)
+            b.send(0xf2, bytes(2), map_message=True)  # duplicate readiness
+            walk = [(2, float_bits(32, -850, -551) | (1 << 96), 97), (11, 0x56, 49), (24, 1, 32)]
+            # An unknown command discards its batch, and a nonfinite rotation
+            # never reaches the viewer. Valid commands keep their blend bits.
+            b.send(0x637, movement((24, 9, 32), (31, 0, 0)), map_message=True)
+            invalid_turn = (14, float_bits(float("nan"), 0, 0), 97)
+            b.send(0x637, movement(invalid_turn, *walk, clock=1300), map_message=True)
+            self.assert_peer_moves(a, bid, 1300, True, [(0, 1500, 32), *walk])
+            b.send(0x637, movement((24, 0, 32), clock=1100), map_message=True)  # older batch
+            # A larger batch crosses the server's five-bit command count.
+            turns = [(14, float_bits(-1.25, 0, 0), 97)] + [(24, i, 32) for i in range(31)]
+            b.send(0x637, movement(*turns, clock=1400), map_message=True)
+            all_commands = [(0, 1600, 32), *turns]
+            self.assert_peer_moves(a, bid, 1400, False, all_commands[:31])
+            self.assert_peer_moves(a, bid, 1400, False, [all_commands[0], *all_commands[31:]])
+            stop = (10, 0, 1)
+            a.send(0x637, movement(stop, clock=1500), map_message=True)
+            self.assert_peer_moves(b, aid, 1500, True, [(0, 1700, 32), stop])
+
+            self.assertEqual(b(0xbf, b"\x01", map_message=True)[0], 0x92)
+            self.assertEqual(b(0xc0, map_message=True), (0x594, b"\x01"))
+            self.assertEqual(a.receive(), (0x355, struct.pack("<IB", bid, 0)))
+            self.roster(b, {bravo[0]: ((32, -850, -551), -1.25, 0)})
+            new_bid = self.assert_arrival(b, bravo, position=(32, -850, -551), yaw=-1.25)
+            self.assertNotEqual(bid, new_bid)
+            self.assertEqual(b(0xf2, bytes(2), map_message=True), (0x61, b""))
+            self.assert_peer_appears(a, new_bid, bravo, (32, -850, -551), -1.25)
+            self.assert_peer_appears(b, aid, alpha, position, yaw, 1500, [stop])
+            # Each direction has its own clock and first-relay reset after re-entry.
+            b.send(0x635, struct.pack("<I", new_bid), map_message=True)
+            with ThreadPoolExecutor(2) as pool:
+                forwards = pool.submit(a.send, 0x637, movement(stop, clock=1600), map_message=True)
+                backwards = pool.submit(b.send, 0x637, movement(stop, clock=20), map_message=True)
+                forwards.result()
+                backwards.result()
+            self.assert_peer_moves(b, aid, 1600, True, [(0, 1800, 32), stop])
+            self.assert_peer_moves(a, new_bid, 20, True, [(0, 220, 32), stop])
+            b.peer.shutdown(socket.SHUT_RDWR)
+            self.assertEqual(a.receive(), (0x355, struct.pack("<IB", new_bid, 0)))
+
+    def test_distance_based_visibility(self):
+        def move(client, position, clock):
+            command = (2, float_bits(*position), 97)
+            client.send(0x637, movement(command, clock=clock), map_message=True)
+            return [(0, clock + 200, 32), command]
+
+        def fence(client):
+            # The reply follows any queued peer packets. Cancel keeps the unit in the world.
+            self.assertEqual(client(0xbf, b"\x01", map_message=True), (0x92, bytes(285)))
+            client.send(0xbf, b"\x00", map_message=True)
+
+        other, password = "scout@example.test", "scout password"
+        self.create_account(other, password)
+        with self.world_session() as a, self.world_session(other, password) as b:
+            self.assertEqual(self.create(a, "Alpha Scout")[0], 3)
+            self.assertEqual(self.create(b, "Bravo Scout")[0], 3)
+            alpha, bravo = self.roster(a)[0][0], self.roster(b)[0][0]
+            aid = self.assert_arrival(a, alpha)
+            self.assertEqual(a(0xf2, bytes(2), map_message=True), (0x61, b""))
+            a.send(0x635, struct.pack("<I", aid), map_message=True)
+            move(a, (0, 0, 0), 100)
+            fence(a)
+
+            bid = self.assert_arrival(b, bravo)
+            self.assertEqual(b(0xf2, bytes(2), map_message=True), (0x61, b""))
+            b.send(0x635, struct.pack("<I", bid), map_message=True)
+            # Distant entry and a diagonal approach outside the entry sphere stay silent.
+            move(b, (100, 0, 100), 200)
+            fence(b)
+            fence(a)
+
+            move(b, (0, 0, 128), 300)
+            self.assert_peer_appears(a, bid, bravo, (0, 0, 128), sender_time=300)
+            self.assert_peer_appears(b, aid, alpha, (0, 0, 0), sender_time=100)
+            commands = move(b, (0, 0, 160), 400)
+            self.assert_peer_moves(a, bid, 400, True, commands)
+            commands = move(b, (0, 0, 145), 500)
+            self.assert_peer_moves(a, bid, 500, False, commands)
+
+            def assert_pair_disappears():
+                self.assertEqual(a.receive(), (0x355, struct.pack("<IB", bid, 0)))
+                self.assertEqual(b.receive(), (0x355, struct.pack("<IB", aid, 0)))
+
+            move(a, (0, 0, -16), 600)
+            assert_pair_disappears()
+            move(a, (0, 0, -10), 700)  # 155 units apart, still hidden
+            fence(a)
+            fence(b)
+
+            move(a, (0, 0, 17), 800)
+            self.assert_peer_appears(b, aid, alpha, (0, 0, 17), sender_time=800)
+            self.assert_peer_appears(a, bid, bravo, (0, 0, 145), sender_time=500)
+            commands = move(a, (0, 1, 17), 900)
+            self.assert_peer_moves(b, aid, 900, True, commands)
+            commands = move(b, (0, 1, 145), 1000)
+            self.assert_peer_moves(a, bid, 1000, True, commands)
+
+            move(b, (0, 1, 178), 1100)
+            assert_pair_disappears()
+            self.assertEqual(b(0xbf, b"\x01", map_message=True)[0], 0x92)
+            self.assertEqual(b(0xc0, map_message=True), (0x594, b"\x01"))
+            fence(a)  # Logging out while hidden sends no second removal.
+
+    def assert_chat_accepted(self, client, slot, name, unit, realm=REALM_NAME):
+        op, body = client.receive()
+        self.assertEqual(op, 0x1c2)
+        b = BitFields(body)
+        self.assertEqual((b.read(16), b.read(6)), (slot, 0))
+        self.assertEqual((b.read_wide(), b.read_wide()), (name, realm))
+        self.assertEqual((b.read(32), b.read(8)), (unit, 0))
+        self.assertLess(b.size - b.offset, 8)
+
+    def assert_chat_received(self, client, text, speaker, unit, channel=4):
+        op, body = client.receive()
+        self.assertEqual(op, 0x1c8)
+        b = BitFields(body)
+        self.assertEqual((b.read(14), b.read(64), b.read(3)), (channel, 0, 0))
+        self.assertEqual((b.read(14), b.read(64), b.read_wide()), (1, speaker[0], speaker[1]))
+        self.assertEqual((b.read_wide(), b.read(3), b.read_wide()), ("", 0, text))
+        self.assertEqual((b.read(22), b.read(32), b.read(8)), (0, unit, 0))
+        self.assertLess(b.size - b.offset, 8)
+
+    def test_local_say(self):
+        def send(client, slot, text, channel=4, tag=0x0b, channel_id=0):
+            bits = BitFields()
+            bits.write(channel, 14)
+            bits.write(channel_id, 64)
+            encoded = wide(text)
+            bits.write(int.from_bytes(encoded, "little"), 8 * len(encoded))
+            bits.write(0, 5)  # plain text
+            bits.write(slot, 16)
+            body = bits.bytes()
+            client.send(0x38c, struct.pack("<BIH", tag, len(body) + 6, 0x1c3) + body)
+
+        def ready(client, unit):
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+
+        def move(client, xyz, clock):
+            client.send(0x637, movement((2, float_bits(*xyz), 97), clock=clock), map_message=True)
+
+        password = "chat test password"
+        self.create_account("bravo@example.test", password)
+        self.create_account("charlie@example.test", password)
+        with (self.world_session() as a, self.world_session("bravo@example.test", password) as b,
+              self.world_session("charlie@example.test", password) as c):
+            send(a, 1, "from the roster")
+            for client, name in [(a, "Alpha Pilot"), (b, "Bravo Pilot"), (c, "Charlie Pilot")]:
+                self.assertEqual(self.create(client, name)[0], 3)
+            alpha, bravo, charlie = (self.roster(client)[0][0] for client in (a, b, c))
+            aid, bid, cid = (self.assert_arrival(client, record)
+                             for client, record in [(a, alpha), (b, bravo), (c, charlie)])
+            ready(a, aid)
+            send(a, 2, "Anyone here?")  # both other clients are still loading
+            self.assert_chat_accepted(a, 2, alpha[1], aid)
+            move(a, (0, 0, 0), 100)
+            send(a, 3, "At the origin")
+            self.assert_chat_accepted(a, 3, alpha[1], aid)
+
+            send(b, 4, "still loading")
+            ready(b, bid)
+            move(b, (0, 0, 155), 100)
+            send(b, 5, "At the boundary")
+            self.assert_chat_accepted(b, 5, bravo[1], bid)
+            self.assert_chat_received(a, "At the boundary", bravo, bid)
+            ready(c, cid)
+            move(c, (0, 0, -155), 100)
+            send(c, 6, "Other side")
+            self.assert_chat_accepted(c, 6, charlie[1], cid)
+            self.assert_chat_received(a, "Other side", charlie, cid)
+
+            # Both listeners hear Alpha even though neither has entered visual range.
+            send(a, 7, "other channel", channel=5)
+            send(a, 7, "custom channel", channel_id=1)
+            send(a, 7, "wrong tag", tag=3)
+            for invalid in ("", "   ", "two\nlines", "a" * 498 + "🚀"):
+                send(a, 7, invalid)
+            line = "Å" * 497 + "🚀"  # 499 UTF-16 code units
+            send(a, 0xbeef, line)
+            self.assert_chat_accepted(a, 0xbeef, alpha[1], aid)
+            self.assert_chat_received(b, line, alpha, aid)
+            self.assert_chat_received(c, line, alpha, aid)
+
+            move(c, (1, 0, -155), 200)  # just outside the 3D sphere
+            send(c, 8, "Out of earshot")
+            self.assert_chat_accepted(c, 8, charlie[1], cid)
+            send(a, 9, "Still there?")
+            self.assert_chat_accepted(a, 9, alpha[1], aid)
+            self.assert_chat_received(b, "Still there?", alpha, aid)
+            move(c, (0, 0, 0), 300)
+            self.assert_peer_appears(c, aid, alpha, (0, 0, 0), sender_time=100)
+            self.assert_peer_appears(a, cid, charlie, (0, 0, 0), sender_time=300)
+            send(c, 10, "Back in range")
+            self.assert_chat_accepted(c, 10, charlie[1], cid)
+            self.assert_chat_received(a, "Back in range", charlie, cid)
+            self.assert_chat_received(b, "Back in range", charlie, cid)
+            self.assertEqual(c(0xbf, b"\x01", map_message=True)[0], 0x92)
+            self.assertEqual(c(0xc0, map_message=True), (0x594, b"\x01"))
+            self.assertEqual(a.receive(), (0x355, struct.pack("<IB", cid, 0)))
+            send(c, 11, "back at roster")
+            send(b, 11, "Still here")
+            self.assert_chat_accepted(b, 11, bravo[1], bid)
+            self.assert_chat_received(a, "Still here", bravo, bid)
+            self.roster(c, {charlie[0]: ((0, 0, 0), START_YAW, 0)})
+
+    def test_realm_whisper(self):
+        def send(client, slot, target, text, realm="", account=False, tag=0x0b):
+            tail = BitFields()
+            tail.write(0, 5)  # plain text
+            tail.write(slot, 16)
+            tail.write(account, 1)
+            body = wide(target) + wide(realm) + wide(text) + tail.bytes()
+            client.send(0x38c, struct.pack("<BIH", tag, len(body) + 6, 0x1d4) + body)
+
+        def fails(client, slot, name, **options):
+            send(client, slot, name, "Private message", **options)
+            op, body = client.receive()
+            self.assertEqual(op, 0x1d9)
+            bits = BitFields(body)
+            self.assertEqual((bits.read_wide(), bits.read(1), bits.read(16)),
+                             (name, options.get("account", False), slot))
+            self.assertLess(bits.size - bits.offset, 8)
+
+        def ready(client):
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+
+        password = "whisper test password"
+        self.create_account("bravo@example.test", password)
+        self.create_account("observer@example.test", password)
+        with (self.world_session() as a, self.world_session("bravo@example.test", password) as b,
+              self.world_session("observer@example.test", password) as observer):
+            send(a, 1, "Bravo Pilöt", "from roster")
+            for client, name in [(a, "Alpha Pilot"), (b, "Bravo Pilöt"), (b, "Bravo Scout"),
+                                 (observer, "Nearby Observer")]:
+                self.assertEqual(self.create(client, name)[0], 3)
+            alpha, = self.roster(a)[0]
+            bravo, scout = self.roster(b)[0]
+            witness, = self.roster(observer)[0]
+            # Two saved destinations exercise both cross-world and distant same-world chat.
+            far = (5000, 2000, -1000)
+            mysql(f"INSERT INTO character_locations (character_id,world,zone,x,y,z,yaw) VALUES "
+                  f"({bravo[0]},42,0,5000,2000,-1000,0),({scout[0]},3460,0,5000,2000,-1000,0)",
+                  self.database)
+            aid = self.assert_arrival(a, alpha)
+            ready(a)
+            oid = self.assert_arrival(observer, witness)
+            ready(observer)
+            self.assert_peer_appears(a, oid, witness)
+            self.assert_peer_appears(observer, aid, alpha)
+
+            bid = self.assert_arrival(b, bravo, world=42, position=far, yaw=0)
+            send(b, 2, alpha[1], "from loading")
+            fails(a, 3, bravo[1])
+            ready(b)
+            fails(a, 4, "Unknown Pilot")
+            fails(a, 5, bravo[1], realm="Another Realm")
+            fails(a, 6, bravo[1], account=True)
+            fails(a, 7, alpha[1])
+            send(a, 8, bravo[1], "wrong tag", tag=3)
+            send(a, 8, bravo[1], "a" * 498 + "🚀")
+            line = "Å" * 497 + "🚀"
+            send(a, 0xbeef, "BRAVO PILÖT", line, realm=REALM_NAME.lower())
+            self.assert_chat_accepted(a, 0xbeef, bravo[1], aid, realm="")
+            self.assert_chat_received(b, line, alpha, aid, channel=6)
+            send(b, 9, alpha[1], "Heard you")
+            self.assert_chat_accepted(b, 9, alpha[1], bid, realm="")
+            self.assert_chat_received(a, "Heard you", bravo, bid, channel=6)
+
+            self.assertEqual(b(0xbf, b"\x01", map_message=True)[0], 0x92)
+            self.assertEqual(b(0xc0, map_message=True), (0x594, b"\x01"))
+            sid = self.assert_arrival(b, scout, position=far, yaw=0)
+            ready(b)
+            fails(a, 10, bravo[1])
+            send(a, 11, scout[1], "Hello Scout")
+            self.assert_chat_accepted(a, 11, scout[1], aid, realm="")
+            self.assert_chat_received(b, "Hello Scout", alpha, aid, channel=6)
+            b.peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(b.stream.read(1), b"")
+            fails(a, 12, scout[1])
+            # The observer shared Alpha's spawn. Its next frame must be its own reply.
+            fails(observer, 13, scout[1])
+            with self.world_session("bravo@example.test", password) as reconnected:
+                new_sid = self.assert_arrival(reconnected, scout, position=far, yaw=0)
+                self.assertNotEqual(sid, new_sid)
+                ready(reconnected)
+                send(reconnected, 14, alpha[1], "Back online")
+                self.assert_chat_accepted(reconnected, 14, alpha[1], new_sid, realm="")
+                self.assert_chat_received(a, "Back online", scout, new_sid, channel=6)
+
+    def test_world_entry(self):
+        with self.world_session() as client:
+            self.assertEqual(self.create(client, "First Pilot")[0], 3)
+            status, char_id = self.create(client, "Second Pilöt", path=3, bones=[0x3f800000] * 64)
+            self.assertEqual(status, 3)
+        self.stop()
+        self.start()
+        with self.world_session() as first, self.world_session() as second:
+            first.send(0x38c, struct.pack("<BIHH", 0x13, 8, 0x82d, 0))
+            record = self.roster(first)[0][1]
+            self.assertEqual(record[:2], (char_id, "Second Pilöt"))
+            unit = self.assert_arrival(first, record)
+            self.assertEqual(second(0x7dd, struct.pack("<Q", char_id)), (0x162, b"\x02"))
+            first.send(0x635, struct.pack("<I", unit), map_message=True)
+            first.send(0x63a, bytes(4), map_message=True)  # zone change during loading
+            self.assertEqual(first(0xf2, bytes(2), map_message=True), (0x61, b""))
+            first.send(0xf2, bytes(2), map_message=True)  # completion is sent only once
+            self.assertEqual(first(0xbf, b"\x01", map_message=True), (0x92, bytes(285)))
+            self.assertEqual(first(0xc0, map_message=True), (0x594, b"\x01"))
+            other, saved = self.roster(first)[0]
+            self.assertEqual(saved, record)
+            next_unit = self.assert_arrival(second, saved, nested=True)
+            self.assertNotEqual(next_unit, unit)
+            # The original socket selects a different character while the first is occupied.
+            other_unit = self.assert_arrival(first, other)
+            self.assertNotIn(other_unit, (unit, next_unit))
+            self.assertEqual(first(0xf2, bytes(2), map_message=True), (0x61, b""))
+            self.assertEqual(first(0xbf, b"\x01", map_message=True), (0x92, bytes(285)))
+            first.send(0xbf, b"\x00", map_message=True)  # cancel keeps this unit in the world
+            first.send(0xc0, map_message=True)
+            self.assertEqual(first(0xbf, b"\x01", map_message=True), (0x92, bytes(285)))
+            self.assertEqual(first(0xc0, map_message=True), (0x594, b"\x01"))
+            self.assertEqual(first(0x7dd, struct.pack("<Q", char_id)), (0x162, b"\x02"))
+            # End this loading session with an orderly TCP shutdown before WorldReady.
+            second.peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(second.stream.read(1), b"")
+            self.assertNotEqual(self.assert_arrival(first, record), unit)
+            self.assertEqual(first(0xf2, bytes(2), map_message=True), (0x61, b""))
+
+    def test_movement_and_position_persistence(self):
+        with self.world_session() as client:
+            status, char_id = self.create(client, "Mobile Pilot")
+            self.assertEqual(status, 3)
+            self.assertEqual(self.create(client, "Stationary Pilot")[0], 3)
+        self.stop()
+        self.start()
+
+        position = (51.25, -848.5, -575.125)
+        facing = 1.375
+        zone = 77
+        start = (START_POSITION, START_YAW, zone)
+        moved = (position, facing, zone)
+        pos_command = (2, float_bits(*position), 97)  # 96-bit vector, blend off
+        turn_command = (14, float_bits(facing, 0, 0), 97)
+        with self.world_session() as client, self.world_session() as observer:
+            record = self.roster(client)[0][0]
+            unit = self.assert_arrival(client, record)
+            client.send(0x637, movement(pos_command), map_message=True)
+            self.assertEqual(client(0xf2, struct.pack("<H", zone), map_message=True), (0x61, b""))
+            client.send(0x637, movement(pos_command), map_message=True)  # still no control receipt
+            self.assertEqual(client(0xbf, b"\x01", map_message=True)[0], 0x92)
+            self.roster(observer, {char_id: start})
+            client.send(0xbf, b"\x00", map_message=True)
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+
+            # A walk contains packed velocity and state as well as an absolute position.
+            client.send(0x637, movement(pos_command, (8, 0, 49), (11, 0, 49), (24, 1, 32)),
+                        map_message=True)
+            client.send(0x637, movement(turn_command), map_message=True)
+            # These coordinates are relative to a platform, including the following packet.
+            client.send(0x637, movement((1, 123, 32), (2, float_bits(1, 2, 3), 97)), map_message=True)
+            client.send(0x637, movement((14, float_bits(0, 0, 0), 97)), map_message=True)
+            client.send(0x637, movement((1, 0, 32), (2, float_bits(float("nan"), 0, 0), 97)),
+                        map_message=True)
+            self.assertEqual(client(0xbf, b"\x01", map_message=True)[0], 0x92)
+            # User's committed record is visible before logout; the other character stays at spawn.
+            self.roster(observer, {char_id: moved})
+            self.assertEqual(client(0xc0, map_message=True), (0x594, b"\x01"))
+            self.assertEqual(self.roster(client, {char_id: moved})[0][0], record)
+
+        self.stop()
+        self.start()
+        final_position = (57.875, -847, -577.5)
+        with self.world_session() as client:
+            unit = self.assert_arrival(client, record, position=position, yaw=facing)
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            client.send(0x63a, struct.pack("<I", zone | (81 << 15)), map_message=True)
+            client.send(0x637, movement((2, float_bits(*final_position), 97)), map_message=True)
+            # A truncated second command must leave the entire malformed batch unapplied.
+            client.send(0x637, movement(pos_command, turn_command)[:-2], map_message=True)
+            self.assertEqual(client.stream.read(1), b"")
+        with self.world_session() as client:
+            self.roster(client, {char_id: (final_position, facing, 81)})
+            self.assert_arrival(client, record, position=final_position, yaw=facing)
+
+    def test_independent_servers_and_ticket_lifetime(self):
+        def try_ticket(grant):
+            endpoint, account_id, secret = grant
+            with socket.create_connection(endpoint, timeout=3) as sock, sock.makefile("rb") as stream:
+                self.world_greeting(stream)
+                sock.sendall(world_hello(account_id, secret, ACCOUNT))
+                if not stream.peek(1):
+                    return False
+                self.assert_slots(stream, world_key(secret))
+                return True
+
+        with self.world_session() as connected:
+            old = self.world_ticket()
+            current = self.world_ticket()
+            self.assertFalse(try_ticket(old))
+            self.auth_process.terminate()
+            self.auth_process.communicate(timeout=5)
+            self.processes.remove(self.auth_process)
+            # Auth is offline. The established realm socket and the pending ticket still work.
+            self.assertEqual(self.create(connected, "Solo Pilot")[0], 3)
+            with ThreadPoolExecutor(2) as pool:
+                self.assertEqual(sorted(pool.map(try_ticket, [current, current])), [False, True])
+            self.start_auth()
+            expired = self.world_ticket()
+            mysql("UPDATE realm_tickets SET expires_at=UTC_TIMESTAMP(6)", self.database)
+            self.assertFalse(try_ticket(expired))
+            self.assertEqual(self.roster(connected)[0][0][1], "Solo Pilot")
+
+    def test_import_existing_sqlite_save(self):
+        legacy = self.directory / "legacy.sqlite3"
+        with sqlite3.connect(legacy) as db:
+            db.executescript("""
+                CREATE TABLE characters (id,realm,owner,name,name_key,creation_id,race,sex,class,
+                                         faction,path,look_ids,look_values,bones);
+                CREATE TABLE character_locations (character_id,world,zone,x,y,z,yaw);
+            """)
+            db.execute("INSERT INTO characters VALUES (47,1,?,?,?,?,1,0,1,166,2,?,?,?)",
+                       (ACCOUNT, "Pilot Nïne", "pilot nïne", 1, bytes(4), bytes(4), bytes(4)))
+            db.execute("INSERT INTO character_locations VALUES (47,3460,17,5.25,-8,51,1.25)")
+        migration = subprocess.check_output([sys.executable, ROOT / "tools/import_sqlite.py", legacy], text=True)
+        mysql(migration, self.database)
+        with self.world_session() as client, self.world_session() as other:
+            roster = self.roster(client, {47: ((5.25, -8, 51), 1.25, 17)})[0]
+            self.assertEqual(roster[0], (47, "Pilot Nïne", 0, 1, 1, 166, 1, 2, [0]))
+            # Two independent MySQL sessions contend for the single free slot.
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(self.create, [client, other], ["Next Pilot", "Last Pilot"]))
+            self.assertEqual(sorted(status for status, _ in results), [3, 9])
+            self.assertGreater(max(char_id for _, char_id in results), 47)
+            self.assert_arrival(client, roster[0], position=(5.25, -8, 51), yaw=1.25)
+
+    def test_persistent_characters(self):
+        bones = [0x3f800000, 0xbe800000]
+        with self.world_session() as exchange:
+            self.assertEqual(self.roster(exchange), ([], [1], 2))
+            self.assertEqual(self.create(exchange, "Pilot Nine", creation_id=1234), (1, 0))
+            self.assertEqual(self.create(exchange, "Pilot Nine", path=4), (1, 0))
+            self.assertEqual(self.create(exchange, "Pilot Nine", bones=[0x7fc00000]), (1, 0))
+            self.assertEqual(self.create(exchange, "Bad7 Name"), (10, 0))
+            result, char_id = self.create(exchange, "Pilot Nïne", bones=bones)
+            self.assertEqual(result, 3)
+            self.assertGreater(char_id, 0)
+            self.assertEqual(self.create(exchange, "pilot NÏNE"), (6, 0))
+            expected = (char_id, "Pilot Nïne", 0, 1, 1, 166, 1, 2, bones)
+            self.assertEqual(self.roster(exchange), ([expected], [1], 1))
+            self.assertEqual(exchange(0x7dd, struct.pack("<Q", char_id + 1)), (0x162, bytes([2])))
+
+        self.stop()
+        self.start()
+        with self.world_session() as exchange:
+            self.assertEqual(self.roster(exchange), ([expected], [1], 1))
+            opcode, realms = exchange(0x7a4)
+            self.assertEqual(opcode, 0x761)
+            summary = BitFields(realms[16 + len(wide(REALM_NAME)) + 29:])
+            self.assertEqual((summary.read(14), summary.read(32)), (1, 1))
+            result, second_id = self.create(exchange, "Second Pilot")
+            self.assertEqual(result, 3)
+            self.assertNotEqual(second_id, char_id)
+            self.assertEqual(self.create(exchange, "Third Pilot"), (9, 0))
+            self.assertEqual(self.roster(exchange)[2], 0)
+        looks = mysql(f"SELECT HEX(look_ids),HEX(look_values) FROM characters WHERE id={char_id}",
+                      self.database).strip().split()
+        self.assertEqual([bytes.fromhex(value) for value in looks],
+                         [struct.pack("<II", 8, 10), struct.pack("<II", 5, 9)])
+
+        self.create_account("other@example.test", "other password")
+        with self.world_session("other@example.test", "other password") as exchange:
+            self.assertEqual(exchange(0x7dd, struct.pack("<Q", char_id)), (0x162, bytes([2])))
+            self.assertEqual(self.roster(exchange), ([], [1], 2))
+            self.assertEqual(self.create(exchange, "Pilot Nïne"), (6, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

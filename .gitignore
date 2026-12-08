@@ -1,0 +1,5 @@
+/.dub/
+/bin/
+/tests/__pycache__/
+/wildstar-characters.sqlite3
+/wildstar-characters.sqlite3-*

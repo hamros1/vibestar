@@ -1,0 +1,153 @@
+# WildStar in D
+
+A standalone D emulator targeting WildStar build 16042. Players authenticate through STS with individual MySQL-backed accounts and connect to a local PvE realm. Players can create level-one characters, select them from their saved roster on later logins, and enter the local world.
+
+## Run locally
+
+Build the two Linux executables with DMD and DUB. The servers use OpenSSL 3, libxml2 and a MySQL C client library (`libmysqlclient.so.21`, `libmysqlclient.so.24`, or `libmariadb.so.3`). The database schema targets MySQL 8 with InnoDB.
+
+```sh
+dub build -c authserver
+dub build -c worldserver
+```
+
+From the project directory, open the MySQL CLI as a database administrator and run the following for a new local installation. MySQL prints the generated application password once.
+
+```sql
+CREATE DATABASE wildstar CHARACTER SET utf8mb4;
+USE wildstar;
+SOURCE sql/schema.sql
+CREATE USER 'wildstar'@'127.0.0.1' IDENTIFIED BY RANDOM PASSWORD;
+GRANT SELECT, INSERT, UPDATE, DELETE ON wildstar.* TO 'wildstar'@'127.0.0.1';
+```
+
+Both processes read the same database settings. The defaults are `WILDSTAR_DB_HOST=127.0.0.1`, `WILDSTAR_DB_PORT=3306`, `WILDSTAR_DB_USER=wildstar` and `WILDSTAR_DB_NAME=wildstar`. Set `WILDSTAR_DB_PASSWORD` to the application password. To use a Unix socket, set `WILDSTAR_DB_SOCKET` and use a MySQL account authorized for the local socket.
+
+For an existing MySQL installation, run `SOURCE sql/schema.sql` in the emulator database to add the player accounts table. Provision the previous startup login with the same name to retain access to its saved characters.
+
+### Create a player account
+
+From a shell with the database settings exported, run this once for each player. Enter the player's password at the prompt.
+
+```bash
+read -rsp 'Player password: ' password && echo
+WILDSTAR_PASSWORD="$password" ./bin/wildstar-auth --create-account pilot@example.test
+unset password
+```
+
+The command assigns a permanent account ID and stores a random salt and SRP verifier. Logins are case-insensitive. Creating an existing login fails and preserves its credentials. New accounts can log in immediately while Auth is running.
+
+### Start the realm
+
+Start one world server and one auth server. This Bash example runs World in the background and stops it when Auth exits.
+
+```bash
+(
+  ./bin/wildstar-world &
+  world_pid=$!
+  trap 'kill "$world_pid" 2>/dev/null; wait "$world_pid" 2>/dev/null' EXIT
+  ./bin/wildstar-auth
+)
+```
+
+All player endpoints bind to IPv4 loopback. Auth serves STS on 6600 and binary auth on 23115. World listens on 24000. Set `--world-port` and `--realm-name` consistently on both processes. For an ephemeral realm port, start World with `--world-port 0` and pass its printed port to Auth. Use `--sts-port` and `--port` on Auth to change its own ports.
+
+### Import existing characters
+
+With the previous server stopped and the MySQL schema initialized with empty character tables, run the following once. The importer opens the SQLite file read-only and writes the roster and available locations in one MySQL transaction. It preserves IDs, owner names and appearance blobs. Older saves without a location table use the novice spawn.
+
+```bash
+set -o pipefail
+python3 tools/import_sqlite.py /path/to/wildstar-characters.sqlite3 | mysql -h 127.0.0.1 -u wildstar -p wildstar
+```
+
+## Realm ownership
+
+WildStar follows the dmangos layout of one DUB package with separate server entry points. Both executables use `wildstar.net` for TCP connections, `wildstar.mysql` for database access and `wildstar.handoff` for realm tickets. The WildStar wire formats live in `wildstar.protocol`.
+
+| DUB target | Entry point | Responsibilities |
+| --- | --- | --- |
+| `authserver` | [auth/main.d](source/wildstar/auth/main.d) | Account management, STS login, game-token exchange and realm handoff |
+| `worldserver` | [world/main.d](source/wildstar/world/main.d) | Realm listener, User sessions and character storage, live World simulation |
+
+The auth process owns STS, game tokens and the initial realm handoff. The world process hosts User and World for one realm. An established player session continues through an auth restart. User accepts the realm handoff and keeps the player's socket and encryption key from the roster through gameplay and back. User handles character creation, reads the account's roster from MySQL, and passes the selected character to World.
+
+World creates a live unit for each visit and owns its unit ID, position, health and loading state. World reports entry and logout events to User, which sends the corresponding client packets on the realm socket. When a movement batch changes the live location, World reports a snapshot to User. User commits the world, zone, coordinates and facing together in MySQL. On logout User releases the unit and resumes roster requests. A disconnect releases the unit and ends the session.
+
+## Characters
+
+Each login has two character slots on the local realm. Create a character with a two-part name (5–30 UTF-16 units, one space). Names are case-insensitively unique within the realm. A successful creation returns the permanent character ID after the database write commits. Log in again with the same account to retrieve its roster.
+
+Character ownership stays keyed by the normalized login name, including for imported rosters. STS and realm tickets identify each authenticated player by their MySQL account ID.
+
+For a build-16042 client, extract `DB/CharacterCreation.tbl` from the client’s `Patch/ClientData` archive and pass `--creation-table /path/to/CharacterCreation.tbl` on every World startup. The final English client supplies 64 free level-one templates. World logs the number it loaded. A count of one with “the development preset” means World is using ID 1 for headless testing, which causes the retail client’s choices to fail at creation. The roster retains the race, sex, class and faction resolved at creation even if the table changes later.
+
+Select a character by its permanent roster ID. The server checks its owner and realm, reserves it for the session, and spawns it at its last saved location. Characters without a saved location start at the novice spawn in world 3460. A missing, foreign, or already active character returns a selection failure and leaves the roster available. Logging out returns the player to the roster on the same connection. Disconnecting releases the character even during loading.
+
+The spawned unit carries the saved name, race, sex, class, faction, path and up to 63 bone settings, the limit of the unit packet. The roster preserves the full bone list. The local starting health is 1000. Appearance options remain stored for future item visuals. Players can walk and turn locally. World accepts movement after world entry and acknowledgement of movement control. It keeps the latest finite absolute coordinates and facing reported by the client. While riding a platform, the character retains its last absolute location for the next login. Starter equipment is pending.
+
+### Seeing other players
+
+Once both players have entered the same world on the local realm, they see each other when their positions are at most 128 world units apart. World measures straight-line distance in three dimensions, including across zone boundaries. Each client receives the other unit’s current position, facing, path and active movement state.
+
+While the pair is visible, World sends each player’s movement to the other. When their distance exceeds 160 units, both clients remove the other unit. The gap between the two distances keeps small movements near the boundary from repeatedly spawning and removing peers. Coming back within 128 units sends a fresh snapshot of the same live unit. Logging out or disconnecting removes the unit from its current viewers. Selecting the character again creates a new unit. The two visibility radii match [NexusTomorrow’s map defaults](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/MapSettings.cs).
+
+### Local chat
+
+Type `/say Hello` after entering the world. Players in the same world on the same realm hear plain-text messages from up to 155 units away, measured in three dimensions from the speaker’s current position. This range applies even across zone boundaries. The speaker receives one acknowledgement, including when speaking alone. Each nearby listener receives the line with the speaker’s character name and live unit ID. Lines can contain up to 499 UTF-16 code units. [Local chat protocol and routing](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/Chat/MapChat.cs)
+
+### Private whispers
+
+Use `/whisper` with another online character’s full name to send a plain-text message anywhere on the same realm, including across worlds. Names are case-insensitive. Only the addressed character receives the message. The sender gets an acknowledgement naming the recipient, or a delivery failure if the character is unavailable. A character can send and receive whispers from world entry until logout or disconnect. Whispers use the same 499 UTF-16 code unit limit as `/say`. [Whisper request format](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/Chat/ChatWhisper.cs)
+
+## Login and handoff
+
+1. STS accepts `/Sts/Connect`. On `/Auth/LoginStart` it looks up the requested login in MySQL and sends a fresh SRP challenge using that account’s stored salt and verifier.
+2. On `/Auth/KeyData` the server verifies the client proof and returns its own proof. Subsequent STS messages use separate RC4 streams for each direction, including `/Auth/LoginFinish`.
+3. After login, the client can list its game account and call `/Auth/RequestGameToken`. Each request issues a random UUID and replaces the account's previous token. Tokens live in memory for two minutes and disappear on restart.
+4. On the binary connection, the client answers `ServerHello` with `ClientHelloAuth`, including its account name and the token in Windows GUID byte order. The server checks build 16042, validates the frame, and atomically spends the token for the matching account. It sends `ServerAuthAccepted` on success or `ServerAuthDenied` for a build or token mismatch. Malformed frames close only the affected connection.
+5. On acceptance, auth sends the realm announcements and `ServerRealmInfo` with the local realm name, endpoint, account ID and a fresh 16-byte session key. Auth records a digest of the session key and a two-minute expiration in MySQL. User redeems the ticket with one conditional delete that matches the account, realm, digest and expiration. A subsequent successful binary login replaces any unspent ticket for that account.
+6. The client connects to the advertised endpoint. User sends an enveloped greeting and validates the account name, ID and ticket in `ClientHelloRealm`. The client sends that hello under the build key. Subsequent traffic uses the key derived from the validated ticket. The auth socket can stay open alongside the world socket.
+7. User grants two character slots. Character-list requests return that account's saved characters and offered creation options. Realm selection reports the account's character count. Choosing the current realm keeps the world connection open.
+8. Selecting a saved character starts the loading screen. The server sends the world and spawn position, creates the character's unit, assigns it to the player, and supplies the path, world settings, movement control and initial player state. Once the client sends its tagged `WorldReady` message, the server sends `WorldEntryComplete` once for that arrival.
+
+The legacy SRP variant and RC4 are used for client compatibility on loopback. Each listener serves up to 16 concurrent connections. STS caps headers at 4 KiB and bodies at 16 KiB. Binary auth and world cap frames at 64 KiB. Both answer bare transport pings with the same one-byte index before and after authentication. World allows five seconds for the initial hello and two minutes between subsequent world frames, including keepalives.
+
+## Verify the exchange
+
+The socket suite requires the MySQL CLI and a test database account allowed to create and drop databases named `wildstar_test_*`. It uses the same `WILDSTAR_DB_*` connection settings and generates a new database name per test.
+
+```sh
+dub test
+dub build -c authserver
+dub build -c worldserver
+python3 tests/auth_smoke.py -v
+```
+
+The Python client starts both executables on ephemeral ports and exercises simultaneous SRP logins for separate players, ticket expiry and concurrent redemption, account isolation, character creation, world entry, movement and persistence after restart. It also checks that stopping Auth preserves an established realm session, and that characters imported from SQLite can enter at their saved location. The multiplayer tests decode spawns, movements and removals on both sockets as players cross the visibility thresholds, return to range, log out and disconnect. Retail-client verification is pending.
+
+## Lessons carried over from dmangos
+
+| Experience in dmangos | Decision here |
+| --- | --- |
+| Moving packet construction out of gameplay required a dedicated migration (`docs/PROTOCOL.md`). | `wildstar.protocol` owns opcodes, framing and bit layout. The auth listener receives a typed login request and asks the protocol layer to encode the result. |
+| Separating the connection from the character made it possible to reason about their lifetimes independently (`docs/DESIGN.md`). | User owns the realm session and character persistence. World owns the live unit for the duration of a visit. |
+| The socket harness and per-module provenance made regressions and protocol assumptions traceable (`tools/harness`, `PROVENANCE.md`). | The first exchange has an independent TCP fixture and pinned wire references below. |
+
+## Wire reference
+
+The reference implementation targets build 16042. Its binary frame starts with a little-endian 32-bit total length and a 16-bit opcode. The greeting body contains a five-bit connection type, so the following 32-bit field starts partway through a byte. [NexusForever build target](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/README.md) · [Frame](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network/Packet/ServerGamePacket.cs) · [Bit order](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network/GamePacketWriter.cs)
+
+The greeting uses the auth listener’s defaults and field order. The reply starts with a 32-bit build. [Auth greeting values](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.AuthServer/Network/AuthSession.cs) · [Greeting layout](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network/Message/Model/ServerHello.cs) · [Opcodes](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network/Message/GameMessageOpcode.cs) · [Client hello layout](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network.Auth/Message/Model/ClientHelloAuth.cs)
+
+STS framing, proof material and key switching follow the published login flow. The packet cipher has an independent build-key test vector. [STS request and response framing](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.StsServer/Network/StsSession.cs) · [Login exchange](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.StsServer/Network/Message/Handler/AuthenticationHandler.cs) · [SRP variant](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Cryptography/Srp6Provider.cs) · [Binary envelope](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Cryptography/PacketCrypt.cs) · [Cipher vectors](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Tests/NexusTomorrow.Transport.Tests/PacketCipherTests.cs)
+
+The auth listener selects the one local realm for the initial handoff. The explicit realm list and selection messages run on the authenticated world socket. [Realm handoff layout](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network.Auth/Message/Model/ServerRealmInfo.cs) · [World hello](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network.World/Message/Model/Pregame/ClientHelloRealm.cs) · [Realm list entry](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network.World/Message/Model/Pregame/RealmInfo.cs) · [Current realm selection](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.WorldServer/Network/Message/Handler/Character/ClientSelectRealmHandler.cs) · [Character list layout](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Network.World/Message/Model/Pregame/ServerCharacterList.cs)
+
+Creation uses the nested world request and returns a six-bit result code. The optional catalog reads the numeric fields of the 16042 client table. [Character create request](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/Pregame/CharacterCreate.cs) · [Create result](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/Pregame/CharacterCreateResult.cs) · [Character creation fields](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.GameTable/Model/CharacterCreationEntry.cs)
+
+The arrival order and tagged ready handshake follow the build-16042 world-entry exchange. The local realm uses the common novice starting coordinates for both factions. [World-entry sequence](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/WorldEntry.cs) · [Client world-ready message](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/WorldEntry/WorldReady.cs) · [Novice starting locations](https://github.com/NexusForever/NexusForever/blob/65773cff3afdc14a5c00e068260d021d0d46608d/Source/NexusForever.Database.Character/CharacterContext.cs#L546)
+
+The local realm reads tagged client movement batches and zone changes. Movement commands in a batch can change the platform, position and facing independently. [ClientMovement layout](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/Movement/ClientMovement.cs) · [Position and platform handling](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Gateway/World/MovementReads.cs)
+
+Observers receive unit creation and path packets, movement batches with the moving unit’s ID and clock, and a unit destruction packet on departure. [Remote unit creation](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/WorldEntry.cs) · [UnitMovement layout](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/Movement/UnitMovement.cs) · [UnitDestroyed layout](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/Entity/UnitDestroyed.cs)

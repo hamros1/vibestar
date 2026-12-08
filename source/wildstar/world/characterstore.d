@@ -1,0 +1,123 @@
+module wildstar.world.characterstore;
+
+import std.bitmanip : littleEndianToNative, nativeToLittleEndian;
+import std.conv : to;
+import std.exception : enforce;
+import std.uni : toLower;
+import wildstar.world.character;
+import wildstar.mysql : MySql, DbError;
+
+final class CharacterStore
+{
+    private MySql db;
+    this(MySql db) { this.db = db; }
+
+    private static ubyte[] blob(const(uint)[] values)
+    {
+        ubyte[] data;
+        foreach (value; values)
+            data ~= nativeToLittleEndian(value);
+        return data;
+    }
+
+    CreateResult create(string owner, ushort realm, const ref NewCharacter draft, const ref CreationCatalog catalog)
+    {
+        if (!validName(draft.name))
+            return CreateResult(CreateStatus.invalidName);
+        auto option = catalog.find(draft.creationId);
+        if (!option)
+        {
+            import std.stdio : stderr;
+            stderr.writefln("Character creation rejected: template %s is unavailable (%s offered)",
+                draft.creationId, catalog.offered.length);
+            return CreateResult(CreateStatus.invalid);
+        }
+        if (draft.path > 3)
+            return CreateResult(CreateStatus.invalid);
+        bool[uint] seen;
+        foreach (label; draft.lookIds)
+        {
+            if (label in seen)
+                return CreateResult(CreateStatus.invalid);
+            seen[label] = true;
+        }
+        foreach (bits; draft.boneBits)
+            if ((bits & 0x7f800000) == 0x7f800000) // non-finite float
+                return CreateResult(CreateStatus.invalid);
+
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        // The exclusive roster row lock serializes slot checks across connections.
+        db.execute!(`INSERT INTO character_rosters (realm, owner) VALUES (?, ?)
+            ON DUPLICATE KEY UPDATE realm=VALUES(realm)`)(realm, owner);
+        auto count = db.query!"SELECT COUNT(*) FROM characters WHERE realm=? AND owner=?"(realm, owner);
+        if (count[0][0].to!uint >= characterSlots)
+        {
+            db.execute!"ROLLBACK"();
+            return CreateResult(CreateStatus.full);
+        }
+        try
+        {
+            db.execute!(`INSERT INTO characters
+                (realm,owner,name,name_key,creation_id,race,sex,class,faction,path,look_ids,look_values,bones)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)(realm, owner, draft.name, draft.name.toLower,
+                option.id, option.race, option.sex, option.classId, option.faction, draft.path,
+                blob(draft.lookIds), blob(draft.lookValues), blob(draft.boneBits));
+        }
+        catch (DbError e)
+        {
+            if (e.code != 1062) throw e;
+            db.execute!"ROLLBACK"();
+            return CreateResult(CreateStatus.nameTaken);
+        }
+        auto id = db.lastId;
+        db.execute!"COMMIT"();
+        return CreateResult(CreateStatus.created, id);
+    }
+
+    void saveLocation(string owner, ushort realm, ulong id, CharacterLocation location)
+    {
+        auto matched = db.execute!(`INSERT INTO character_locations (character_id,world,zone,x,y,z,yaw)
+            SELECT id,?,?,?,?,?,? FROM characters WHERE id=? AND realm=? AND owner=?
+            ON DUPLICATE KEY UPDATE world=VALUES(world),zone=VALUES(zone),x=VALUES(x),
+                y=VALUES(y),z=VALUES(z),yaw=VALUES(yaw)`)(location.world, location.zone,
+            location.position[0], location.position[1], location.position[2], location.yaw, id, realm, owner);
+        enforce(matched > 0, "Character location has no matching owner and realm");
+    }
+
+    Character[] list(string owner, ushort realm)
+    {
+        auto rows = db.query!(`SELECT id,name,creation_id,race,sex,class,faction,path,bones,
+                l.world,l.zone,l.x,l.y,l.z,l.yaw
+            FROM characters c LEFT JOIN character_locations l ON l.character_id=c.id
+            WHERE c.owner=? AND c.realm=? ORDER BY c.id`)(owner, realm);
+        Character[] roster;
+        foreach (row; rows)
+        {
+            Character c;
+            c.id = row[0].to!ulong;
+            c.choices.name = row[1];
+            c.option = CreationOption(row[2].to!uint, row[3].to!uint, row[4].to!uint,
+                row[5].to!uint, row[6].to!uint);
+            c.choices.creationId = c.option.id;
+            c.choices.path = row[7].to!uint;
+            auto bones = cast(const(ubyte)[])row[8];
+            enforce(bones.length % 4 == 0 && bones.length <= 1024, "Invalid stored character bones");
+            while (bones.length)
+            {
+                c.choices.boneBits ~= littleEndianToNative!uint(bones[0 .. 4]);
+                bones = bones[4 .. $];
+            }
+            if (row[9].length)
+            {
+                c.location.world = row[9].to!ushort;
+                c.location.zone = row[10].to!ushort;
+                foreach (i, ref component; c.location.position)
+                    component = row[11 + i].to!float;
+                c.location.yaw = row[14].to!float;
+            }
+            roster ~= c;
+        }
+        return roster;
+    }
+}
