@@ -372,7 +372,10 @@ final class LocalMap
             if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned ||
                 caster.character.option.classId != stalkerClass) return CastResult.unknown;
             if (request.slot) return CastResult.invalidSlot;
-            if (!request.target) request.target = caster.selectedCreature;
+            // Shred can name its caster in the cast packet. The client sends
+            // the selected unit separately before the button press.
+            if (!request.target || request.target == caster.id)
+                request.target = caster.selectedCreature;
             if (request.target !in caster.visibleCreatures) return CastResult.noTarget;
             foreach (ref target; creaturesByWorld[caster.location.world])
             {

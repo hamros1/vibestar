@@ -1136,13 +1136,22 @@ class AuthSmokeTest(unittest.TestCase):
             recovery = (0x937, struct.pack("<IIB", target, 200, 0))
             self.assertEqual(a.receive(), recovery)
             self.assertEqual(b.receive(), recovery)
-            # Default continuous-cast mode sends button transitions without a client cast ID.
+            # Build 16042 selects the dummy separately and sends the caster's own
+            # ID on the continuous-cast button transitions.
             a.send(0x637, movement((14, float_bits(1.57, 0, 0), 97), clock=1200), map_message=True)
             self.assertEqual(b.receive()[0], 0x638)
-            a.send(0x4db, struct.pack("<HIB", 0, target, 0), map_message=True)
-            a.send(0x4db, struct.pack("<HIB", 0, target, 1), map_message=True)
-            self.assertEqual(a.receive()[0], 0x7ff)
-            self.assertEqual(b.receive()[0], 0x7ff)
+            a.send(0x185, bytes(4), map_message=True)
+            a.send(0x4db, struct.pack("<HIB", 0, aid, 1), map_message=True)
+            rejected(a, 0, 0x5b)
+            a.send(0x185, struct.pack("<I", target), map_message=True)
+            a.send(0x4db, struct.pack("<HIB", 0, aid, 0), map_message=True)
+            a.send(0x4db, struct.pack("<HIB", 0, aid, 1), map_message=True)
+            start = a.receive()
+            self.assertEqual(start[0], 0x7ff)
+            hit = [start] + [a.receive() for _ in range(4)]
+            self.assertEqual([b.receive() for _ in range(5)], hit)
+            self.assertEqual([op for op, body in hit], [0x7ff, 0x7f4, 0x247, 0x937, 0x7fe])
+            self.assertEqual(hit[3][1], struct.pack("<IIB", target, 175, 0))
 
     def test_world_entry(self):
         with self.world_session() as client:
