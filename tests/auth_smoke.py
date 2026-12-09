@@ -242,15 +242,15 @@ class AuthSmokeTest(unittest.TestCase):
             setattr(self, field, ("127.0.0.1", int(match[1])))
         return process
 
-    def start(self, creation_table=None, two_workers=False):
+    def start(self, creation_table=None, private_workers=()):
         args = [WORLD, "--world-port", "0", "--realm-name", REALM_NAME]
         if not os.environ.get("WILDSTAR_TEST_STANDALONE"):
             self.worker_name = self.database
             self.start_worker()
             args.extend(["--connect-worker", self.worker_name])
-            if two_workers:
-                self.start_private_worker()
-                args.extend(["--private-worker", self.worker_name + "_private"])
+            for suffix in private_workers:
+                self.private_worker = self.start_private_worker(suffix)
+                args.extend(["--private-worker", self.worker_name + suffix])
         if creation_table:
             args.extend(["--creation-table", creation_table])
         self.launch(args, ["world"])
@@ -260,9 +260,10 @@ class AuthSmokeTest(unittest.TestCase):
         self.worker_process = self.launch([WORLD, "--worker", self.worker_name], [])
         self.assertIn("World worker listening", self.worker_process.stdout.readline())
 
-    def start_private_worker(self):
-        self.private_worker = self.launch([WORLD, "--worker", self.worker_name + "_private", "--private-instance"], [])
-        self.assertIn("World worker listening", self.private_worker.stdout.readline())
+    def start_private_worker(self, suffix="_private"):
+        process = self.launch([WORLD, "--worker", self.worker_name + suffix, "--private-instance"], [])
+        self.assertIn("World worker listening", process.stdout.readline())
+        return process
 
     def start_auth(self):
         self.auth_process = self.launch([AUTH, "--port", "0", "--sts-port", "0",
@@ -1608,7 +1609,7 @@ class AuthSmokeTest(unittest.TestCase):
     @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires two World workers")
     def test_instance_portal_round_trip(self):
         self.stop()
-        self.start(two_workers=True)
+        self.start(private_workers=("_private",))
         other = "observer@example.test"
         self.create_account(other, PASSWORD)
         position = (145, -882, -417)
@@ -1694,6 +1695,121 @@ class AuthSmokeTest(unittest.TestCase):
                 ready(reconnect, aid, public_notice)
                 self.assert_peer_appears(b, aid, alpha, position, 0)
                 self.assert_peer_appears(reconnect, bid, bravo, position, 0)
+
+    @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires private instances")
+    def test_isolated_servicebots_and_saved_instance_loot(self):
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        mysql("UPDATE creature_template SET health=25 WHERE id=50868", self.database)
+        self.stop()
+        self.start(private_workers=("_private",))
+        self.create_account("bravo@example.test", PASSWORD)
+        position = (145, -882, -417)
+        ready = struct.pack("<H", 5966)
+        private_notice = "Entered the private test instance."
+
+        def enter(client, record, *, transfer=False, private=False, bag=()):
+            unit = self.assert_arrival(client, record, position=position, yaw=1.5, bag=bag, transfer=transfer)
+            self.assertEqual([client.receive()[0] for _ in range(3)], [0x111, 0x1a0, 0x19d])
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+            self.assertEqual(client(0xf2, ready, map_message=True), (0x61, b""))
+            if private:
+                self.assert_chat_received(client, private_notice, (0, ""), 0, channel=2)
+            op, body = client.receive()
+            self.assertEqual(op, 0x262)
+            bits = BitFields(body)
+            bot = bits.read(32)
+            self.assertEqual((bits.read(6), bits.read(18)), (0, 39994))
+            return unit, bot
+
+        def open_copy(client, name):
+            status, char_id = self.create(client, name)
+            self.assertEqual(status, 3)
+            mysql(f"UPDATE characters SET class=5 WHERE id={char_id};"
+                  f"INSERT INTO character_locations VALUES ({char_id},3460,5966,145,-882,-417,1.5)", self.database)
+            record, = self.roster(client, {char_id: (position, 1.5, 5966)})[0]
+            unit, bot = enter(client, record)
+            send_say(client, 1, "!portal")
+            self.assert_chat_accepted(client, 1, name, unit)
+            self.assertEqual(client.receive(), (0x355, struct.pack("<IB", bot, 0)))
+            self.assertEqual(client.receive(), (0x639, b""))
+            unit, bot = enter(client, record, transfer=True, private=True)
+            return record, unit, bot
+
+        def kill_and_loot(client, unit, bot):
+            client.send(0x4db, struct.pack("<HIB", 0, bot, 1), map_message=True)
+            for op in (0x7ff, 0x7f4, 0x247, 0x937, 0x7fe, 0x88c, 0x804):
+                self.assertEqual(client.receive()[0], op)
+            source, item = self.loot_offer(client)
+            op, body = client(0x1ad, map_message=True)
+            self.assertEqual(op, 0x111)
+            guid = struct.unpack_from("<Q", body)[0]
+            self.assert_bag_item(BitFields(body).read, guid, 8115, 0, 1, 0xf)
+            self.assert_loot_removed(client, source, item, unit)
+            return guid
+
+        with self.world_session() as a, self.world_session("bravo@example.test", PASSWORD) as b:
+            alpha, aid, abot = open_copy(a, "Alpha Pilot")
+            bravo, bid, bbot = open_copy(b, "Bravo Pilot")
+            aguid = kill_and_loot(a, aid, abot)
+            send_whisper(a, 2, bravo[1], "Mine is down")
+            self.assert_chat_accepted(a, 2, bravo[1], aid, realm="")
+            self.assert_chat_received(b, "Mine is down", alpha, 0, channel=6)
+            bguid = kill_and_loot(b, bid, bbot)
+            self.assertNotEqual(aguid, bguid)
+            directory = "SELECT character_id,id,worker FROM practice_instance ORDER BY character_id"
+            saved = mysql(directory, self.database)
+            rows = [r.split() for r in saved.splitlines()]
+            self.assertEqual([int(row[0]) for row in rows], [alpha[0], bravo[0]])
+            self.assertNotEqual(rows[0][1], rows[1][1])
+            self.assertEqual([row[2] for row in rows], [self.worker_name + "_private"] * 2)
+
+        self.stop()
+        self.start(private_workers=("_second", "_private"))
+        with self.world_session() as a, self.world_session("bravo@example.test", PASSWORD) as b:
+            enter(a, alpha, private=True, bag=[(aguid, 8115, 0, 1)])
+            enter(b, bravo, private=True, bag=[(bguid, 8115, 0, 1)])
+            self.assertEqual(mysql(directory, self.database), saved)
+            # Both saved instances still belong to the original worker after reordering.
+            self.private_worker.kill()
+            self.private_worker.communicate(timeout=5)
+            self.processes.remove(self.private_worker)
+            self.assertEqual(a.stream.read(1), b"")
+            self.assertEqual(b.stream.read(1), b"")
+
+    @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires a private worker pool")
+    def test_existing_private_memberships_and_worker_placement(self):
+        self.stop()
+        self.start(private_workers=("_first", "_second"))
+        self.create_account("bravo@example.test", PASSWORD)
+        with self.world_session() as a, self.world_session("bravo@example.test", PASSWORD) as b:
+            self.create(a, "Alpha Pilot")
+            self.create(b, "Bravo Pilot")
+            self.create(a, "Spare Pilot")
+            alpha = self.roster(a)[0][0]
+            bravo, = self.roster(b)[0]
+            # Pre-directory saves contain only the character_private_instance marker.
+            mysql("INSERT INTO character_private_instance SELECT id FROM characters", self.database)
+            self.assert_arrival(a, alpha)
+            self.assert_arrival(b, bravo)
+            directory = "SELECT worker FROM practice_instance ORDER BY character_id"
+            first, second = [self.worker_name + suffix for suffix in ("_first", "_second")]
+            self.assertEqual(mysql(directory, self.database).splitlines(), [first, second])
+            self.private_worker.kill()
+            self.private_worker.communicate(timeout=5)
+            self.processes.remove(self.private_worker)
+            self.assertEqual(b.stream.read(1), b"")
+            with self.world_session("bravo@example.test", PASSWORD) as roster:
+                self.assertEqual(roster(0x7dd, struct.pack("<Q", bravo[0])), (0x162, b"\x02"))
+            self.assertEqual(a(0xf2, bytes(2), map_message=True), (0x61, b""))
+            self.assert_chat_received(a, "Entered the private test instance.", (0, ""), 0, channel=2)
+            # A fresh fourth character would prefer the offline second worker.
+            with self.world_session("bravo@example.test", PASSWORD) as roster:
+                status, char_id = self.create(roster, "Reserve Pilot")
+                self.assertEqual(status, 3)
+                reserve = self.roster(roster)[0][-1]
+                mysql(f"INSERT INTO character_private_instance VALUES ({char_id})", self.database)
+                self.assert_arrival(roster, reserve)
+                self.assertEqual(mysql(directory, self.database).splitlines(), [first, second, first])
 
     @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires a separate World worker")
     def test_worker_restart_preserves_user_listener(self):

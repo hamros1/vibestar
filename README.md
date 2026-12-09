@@ -85,9 +85,13 @@ Apply `sql/schema.sql` to an existing installation before starting the updated s
 ./bin/wildstar-world --connect-worker realm1 --private-worker practice --creation-table /path/to/CharacterCreation.tbl
 ```
 
-Stand within eight units of the Target Dummy in world 3460, zone 5966, and type `/say !portal` while alive and out of combat. The portal uses the dummy's location at `(145.397, -881.608, -417.391)` in both copies. A chat message confirms which instance you entered. Use the same command there to return. The private worker hosts one shared test instance with its own creatures and ground loot.
+Stand within eight units of the Target Dummy in world 3460, zone 5966, and type `/say !portal` while alive and out of combat. The portal uses the dummy's location at `(145.397, -881.608, -417.391)` in both copies. A chat message confirms which instance you entered. Use the same command there to return. Each character gets a personal practice instance. Two players can kill and loot their own Sabotaged Servicebots at the same coordinates. Realm whispers work between the copies.
 
-User reserves space on the destination worker, waits for the source to save the position and remove the unit, then starts the new visit on the same connection. Health, facing and inventory carry across. Players can see and hear `/say` only within their instance. Realm whispers work across both. MySQL remembers the selected instance on logout. If its worker is offline at login, character selection becomes available again when the worker restarts. Attempting the portal while the destination is offline keeps the player on the source.
+User stores each instance ID, owner and worker name in MySQL’s `practice_instance` table. To add capacity, start another named worker with `--private-instance` and add a second `--private-worker NAME` to User. For a new instance, User rotates the preferred worker by character ID and tries the other configured workers if that worker is unavailable. Existing assignments keep their worker across restarts and configuration reordering. Characters saved in the former shared copy receive a personal instance on their next world entry.
+
+A worker keeps an empty private map running for two minutes so a quick reconnect can see an existing corpse or uncollected drop. After that, or after a worker restart, the next visit recreates the NPCs from their spawn templates. The instance ID and collected inventory persist in MySQL.
+
+User reserves space on the destination worker, waits for the source to save the position and remove the unit, then starts the new visit on the same connection. Health, facing and inventory carry across. Players can see and hear `/say` only within their instance. MySQL remembers the selected instance on logout. If its worker is offline at login, character selection becomes available again when the worker restarts. Attempting the portal while the destination is offline keeps the player on the source.
 
 ## Characters
 

@@ -7,6 +7,12 @@ import std.exception : enforce;
 import std.file : read;
 import std.utf : toUTF16;
 
+struct InstanceRoute
+{
+    ulong id;
+    string worker;
+}
+
 enum characterSlots = 2;
 
 struct CreationOption

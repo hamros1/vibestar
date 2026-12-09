@@ -1,11 +1,12 @@
 module wildstar.world.user;
 
 import core.time : minutes, seconds;
+import std.algorithm : canFind;
 import std.exception : enforce;
 import std.socket : Socket;
 import std.stdio : stderr;
 import std.uni : toLower;
-import wildstar.world.character : CharacterLocation, CreationCatalog, CreateResult, CreateStatus;
+import wildstar.world.character : Character, InstanceRoute, CharacterLocation, CreationCatalog, CreateResult, CreateStatus;
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
 import wildstar.world.port;
@@ -28,18 +29,18 @@ final class RealmUser
 {
     private LocalRealm realm;
     private PrepareVisit prepare;
-    private bool portalEnabled;
+    private string[] privateWorkers;
     private CreationCatalog catalog;
     private DbConfig database;
 
     private UserSession[string] online;
     private bool[ulong] reserved;
 
-    this(LocalRealm realm, PrepareVisit prepare, DbConfig database, string creationTable, bool portalEnabled)
+    this(LocalRealm realm, PrepareVisit prepare, DbConfig database, string creationTable, string[] privateWorkers)
     {
         this.realm = realm;
         this.prepare = prepare;
-        this.portalEnabled = portalEnabled;
+        this.privateWorkers = privateWorkers;
         catalog = CreationCatalog.load(creationTable);
         stderr.writefln("Loaded %s character creation templates from %s", catalog.offered.length,
             creationTable.length ? creationTable : "the development preset");
@@ -75,7 +76,7 @@ final class RealmUser
             if (localRealm && !request.accountWhisper && recipient && *recipient !is speaker)
             {
                 auto message = chatReceived(ChatChannel.whisper, speaker.characterId, speaker.name,
-                    speaker.privateInstance == (*recipient).privateInstance ? speaker.visit.id : 0, request.line.text);
+                    speaker.instanceId == (*recipient).instanceId ? speaker.visit.id : 0, request.line.text);
                 if ((*recipient).outbox.send(message))
                 {
                     speaker.outbox.send(chatAccepted(request.line.chatId, (*recipient).name, "", speaker.visit.id));
@@ -125,7 +126,8 @@ private final class UserSession : UserEndpoint
     WorldVisit visit;
     ulong characterId;
     string name;
-    bool privateInstance, notifyArrival;
+    ulong instanceId;
+    bool notifyArrival;
 
     this(RealmUser user, CharacterStore store, Socket peer, string account, ulong key, WorldOutbox outbox)
     {
@@ -218,14 +220,12 @@ private final class UserSession : UserEndpoint
                 if (c.id == id && c.option.canSpawn)
                 {
                     name = c.choices.name;
-                    privateInstance = characters.inPrivateInstance(id);
-                    if (privateInstance && !user.portalEnabled) break;
-                    auto slot = user.prepare(privateInstance);
+                    InstanceRoute route;
+                    auto slot = reserveDestination(characters.inPrivateInstance(id), route);
                     scope (exit) slot.close();
                     if (slot.enter is null) break;
-                    visit = slot.enter(Arrival(c, characters.inventory(id), user.realm.name,
-                        WorldUnit.maxHealth, user.portalEnabled), this);
-                    notifyArrival = privateInstance;
+                    enter(slot, route, c, WorldUnit.maxHealth);
+                    notifyArrival = instanceId != 0;
                     if (visit !is null) return;
                     break;
                 }
@@ -240,9 +240,43 @@ private final class UserSession : UserEndpoint
         send(chatReceived(ChatChannel.system, 0, "", 0, text));
     }
 
+    private Admission reserveDestination(bool practice, out InstanceRoute route)
+    {
+        if (!practice) return user.prepare(null);
+
+        route = characters.practiceInstance(characterId);
+        auto workers = user.privateWorkers;
+        if (route.id)
+            return workers.canFind(route.worker) ? user.prepare(route.worker) : Admission.init;
+
+        // A new copy can start on any available private worker. Once assigned,
+        // its stored worker remains authoritative even if the configured order changes.
+        foreach (offset; 0 .. workers.length)
+        {
+            auto name = workers[((characterId - 1) % workers.length + offset) % workers.length];
+            auto slot = user.prepare(name);
+            if (slot.enter !is null)
+            {
+                route.worker = name;
+                return slot;
+            }
+        }
+        return Admission.init;
+    }
+
+    private void enter(Admission slot, InstanceRoute route, Character character, uint health)
+    {
+        if (route.worker.length && !route.id)
+            route = characters.assignInstance(characterId, route.worker);
+        visit = slot.enter(Arrival(character, characters.inventory(characterId), user.realm.name,
+            health, user.privateWorkers.length != 0, route.id), this);
+        if (visit !is null) instanceId = route.id;
+    }
+
     private void transfer()
     {
-        auto destination = user.prepare(!privateInstance);
+        InstanceRoute route;
+        auto destination = reserveDestination(instanceId == 0, route);
         scope (exit) destination.close();
         if (destination.enter is null)
         {
@@ -264,11 +298,9 @@ private final class UserSession : UserEndpoint
         foreach (c; characters.list(account, user.realm.id))
             if (c.id == characterId)
             {
-                visit = destination.enter(Arrival(c, characters.inventory(c.id), user.realm.name,
-                    health, true), this);
+                enter(destination, route, c, health);
                 enforce(visit !is null, "Destination refused the transfer");
-                privateInstance = !privateInstance;
-                characters.setPrivateInstance(characterId, privateInstance);
+                characters.setPrivateInstance(characterId, instanceId != 0);
                 notifyArrival = true;
                 return;
             }
@@ -280,7 +312,7 @@ private final class UserSession : UserEndpoint
         user.arrive(this);
         if (notifyArrival)
         {
-            notice(privateInstance ? "Entered the private test instance." : "Returned to the public instance.");
+            notice(instanceId ? "Entered the private test instance." : "Returned to the public instance.");
             notifyArrival = false;
         }
     }
@@ -348,7 +380,7 @@ private final class UserSession : UserEndpoint
         scope (exit)
         {
             user.unpublish(this, true);
-            privateInstance = false;
+            instanceId = 0;
             notifyArrival = false;
             visit = null;
             characterId = 0;

@@ -13,6 +13,7 @@ struct Arrival
     string realmName;
     uint health = WorldUnit.maxHealth;
     bool portalEnabled;
+    ulong instanceId; // zero is the public world
 }
 
 interface VisitHost
@@ -48,4 +49,4 @@ struct Admission
     void close() { if (cancel !is null) cancel(); }
 }
 
-alias PrepareVisit = Admission delegate(bool privateInstance);
+alias PrepareVisit = Admission delegate(string privateWorker);

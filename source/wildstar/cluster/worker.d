@@ -11,7 +11,7 @@ import wildstar.net.transport : readFrame;
 import wildstar.protocol.frame : Packet, decodeHeader, headerSize;
 import wildstar.world.character : CharacterLocation;
 import wildstar.world.loot : GroundLoot, Pickup;
-import wildstar.world.map : LocalMap;
+import wildstar.world.instances : InstanceMaps;
 import wildstar.world.port;
 import wildstar.world.visit : SimulationVisit;
 
@@ -51,7 +51,7 @@ private final class RemoteHost : VisitHost
     override Pickup collect(GroundLoot d) { return unpack!Pickup(exchange(Message.loot, pack(d))); }
 }
 
-void listenWorker(LocalMap map, string name, bool privateInstance)
+void listenWorker(InstanceMaps maps, string name, bool privateInstance)
 {
     auto server = listener("world", name);
     scope (exit) server.close();
@@ -67,10 +67,13 @@ void listenWorker(LocalMap map, string name, bool privateInstance)
         enforce(p.opcode == Message.open, "Expected worker visit");
         auto hello = unpack!VisitHello(p.body);
         enforce(hello.versionNumber == protocolVersion, "Worker protocol version mismatch");
+        enforce(privateInstance == (hello.arrival.instanceId != 0), "Instance belongs to a different worker role");
         auto events = connect("events", hello.eventChannel);
         scope (exit) events.close();
         enforce(peerPid(events) == pid, "Visit channels belong to different processes");
         auto host = new RemoteHost(events, commands);
+        auto map = maps.acquire(hello.arrival.instanceId);
+        scope (exit) maps.release(hello.arrival.instanceId);
         auto visit = SimulationVisit.open(map, hello.arrival, host);
         scope (exit) if (visit !is null) visit.close();
         if (visit is null)

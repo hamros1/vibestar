@@ -86,6 +86,21 @@ final class CharacterStore
         enforce(matched > 0, "Character location has no matching owner and realm");
     }
 
+    InstanceRoute practiceInstance(ulong characterId)
+    {
+        auto rows = db.query!"SELECT id,worker FROM practice_instance WHERE character_id=?"(characterId);
+        return rows.length ? InstanceRoute(rows[0][0].to!ulong, rows[0][1]) : InstanceRoute.init;
+    }
+
+    InstanceRoute assignInstance(ulong characterId, string worker)
+    {
+        db.execute!(`INSERT INTO practice_instance (character_id,worker) VALUES (?,?)
+            ON DUPLICATE KEY UPDATE character_id=VALUES(character_id)`)(characterId, worker);
+        auto route = practiceInstance(characterId);
+        enforce(route.worker == worker, "Instance already assigned to another worker");
+        return route;
+    }
+
     bool inPrivateInstance(ulong id)
     {
         return db.query!"SELECT character_id FROM character_private_instance WHERE character_id=?"(id).length != 0;
