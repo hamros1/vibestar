@@ -10,10 +10,18 @@ import wildstar.world.character : CharacterLocation;
 /// The database owns home. Only World advances location and the current walk.
 struct CreatureSpawn
 {
+    enum Life { alive, corpse, absent }
+    enum corpseDurationMs = 4_000;
+    enum absentDurationMs = 6_000;
+    Life life;
+    ulong lifeDeadline;
     uint spawnId, unitId;
     uint creatureId, displayId, faction, level, health;
     uint maxHealth;
     bool trainingTarget;
+    uint meleeDamage;
+    ulong opponentCharacter, nextSwing;
+    bool returningHome;
     MonoTime recoverAt;
     CharacterLocation home, location;
     float wanderRadius = 0;
@@ -24,8 +32,28 @@ struct CreatureSpawn
     ulong sampleTime;
     bool walking() const @safe { return walkEnd != 0; }
 
-    /// Return true on a start or stop, when observers need new movement commands.
-    bool advance(ulong now)
+    void die(ulong now)
+    {
+        life = Life.corpse;
+        lifeDeadline = now + corpseDurationMs;
+        sampleTime = now;
+        walkEnd = 0;
+        opponentCharacter = nextSwing = 0;
+        returningHome = false;
+    }
+
+    void respawn(uint newUnitId, ulong now)
+    {
+        unitId = newUnitId;
+        life = Life.alive;
+        lifeDeadline = 0;
+        health = maxHealth;
+        location = home;
+        sampleTime = now;
+        nextWalk = now + 1_000;
+    }
+
+    bool sampleWalk(ulong now)
     {
         sampleTime = now;
         if (walking)
@@ -42,22 +70,35 @@ struct CreatureSpawn
                 location.position[i] = origin[i] + (destination[i] - origin[i]) * t;
             return false;
         }
-        if (now < nextWalk || !wanderRadius) return false;
+        return false;
+    }
 
+    void walkTo(float[3] point, float speed)
+    {
         origin = location.position;
+        destination = point;
+        auto dx = point[0] - origin[0], dz = point[2] - origin[2];
+        location.yaw = atan2(-dx, -dz);
+        walkStart = sampleTime;
+        walkEnd = walkStart + 1 + cast(ulong)(sqrt(dx*dx + dz*dz) * 1000 / speed);
+    }
+
+    /// Return true on a start or stop, when observers need new movement commands.
+    bool advance(ulong now)
+    {
+        if (sampleWalk(now)) return true;
+        if (walking || now < nextWalk || !wanderRadius) return false;
+
+        auto position = location.position;
         // Pick a point in the opposite half of the home circle for a visible walk.
-        auto towardHome = atan2(home.position[2] - origin[2], home.position[0] - origin[0]);
-        auto angle = origin == home.position ? uniform(0.0, 2 * PI)
+        auto towardHome = atan2(home.position[2] - position[2], home.position[0] - position[0]);
+        auto angle = position == home.position ? uniform(0.0, 2 * PI)
             : towardHome + uniform(-PI / 2, PI / 2);
         auto radius = wanderRadius * uniform(0.5, 1.0);
-        destination = home.position;
-        destination[0] += cast(float)(radius * cos(angle));
-        destination[2] += cast(float)(radius * sin(angle));
-        auto dx = destination[0] - origin[0];
-        auto dz = destination[2] - origin[2];
-        location.yaw = atan2(-dx, -dz);
-        walkStart = now;
-        walkEnd = now + 1 + cast(ulong)(sqrt(dx*dx + dz*dz) * 500); // 2 units/second
+        auto point = home.position;
+        point[0] += cast(float)(radius * cos(angle));
+        point[2] += cast(float)(radius * sin(angle));
+        walkTo(point, 2);
         return true;
     }
 }
@@ -65,10 +106,12 @@ struct CreatureSpawn
 CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
 {
     auto rows = db.query!(`SELECT s.id,t.creature_id,t.display_id,t.faction,t.level,t.health,
-        s.world,s.zone,s.x,s.y,s.z,s.yaw,COALESCE(w.radius,0),training.template_id IS NOT NULL
+        s.world,s.zone,s.x,s.y,s.z,s.yaw,COALESCE(w.radius,0),training.template_id IS NOT NULL,
+        COALESCE(melee.damage,0)
         FROM creature_spawn s JOIN creature_template t ON t.id=s.template_id
         LEFT JOIN creature_spawn_wander w ON w.spawn_id=s.id
         LEFT JOIN creature_training_target training ON training.template_id=t.id
+        LEFT JOIN creature_melee melee ON melee.template_id=t.id
         WHERE s.realm=? ORDER BY s.id`)(realm);
     CreatureSpawn[] spawns;
     foreach (row; rows)
@@ -89,6 +132,7 @@ CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
         spawn.location = spawn.home;
         spawn.wanderRadius = row[12].to!float;
         spawn.trainingTarget = row[13] == "1";
+        spawn.meleeDamage = row[14].to!uint;
         spawns ~= spawn;
     }
     return spawns;

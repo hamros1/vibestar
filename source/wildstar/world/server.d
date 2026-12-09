@@ -21,7 +21,7 @@ void listenWorld(LocalRealm realm, DbConfig database, string creationTable, Crea
     realm.port = (cast(InternetAddress)world.localAddress).port;
     auto map = new LocalMap(spawns);
     auto user = new RealmUser(realm, map, database, creationTable);
-    if (spawns.any!(s => s.wanderRadius > 0 || s.trainingTarget))
+    if (spawns.any!(s => s.wanderRadius > 0 || s.trainingTarget || s.meleeDamage))
     {
         auto simulation = new Thread({
             auto start = MonoTime.currTime;

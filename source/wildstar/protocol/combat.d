@@ -113,8 +113,27 @@ ubyte[] healthChanged(uint unit, uint health)
     BitWriter b;
     b.put!32(unit);
     b.put!32(health);
-    b.put!1(0);
+    b.put!1(health == 0);
     return encodeFrame(0x937, b.bytes);
+}
+
+ubyte[] creatureDeathState(uint unit)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!1(1); // dead
+    b.put!5(0);
+    b.put!32(0); // no revival health
+    return encodeFrame(0x88c, b.bytes);
+}
+
+ubyte[] playerHealthChanged(uint unit, uint health)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!32(health);
+    b.put!18(0);
+    return encodeFrame(0x92f, b.bytes);
 }
 
 ubyte[] shredCooldown()
@@ -163,7 +182,9 @@ ubyte[][] shredHit(const ref CombatHit hit)
     damage.put!32(hit.damage);
     damage.put!32(hit.damage); // before mitigation
     foreach (i; 0 .. 4) damage.put!32(0); // shield, absorb, overkill, glance
-    damage.put!3(0); // vulnerable, killed, periodic
+    damage.put!1(0); // vulnerable
+    damage.put!1(hit.health == 0); // killed
+    damage.put!1(0); // periodic
     damage.put!3(1); // physical
     damage.put!8(8); // damage effect
     damage.put!32(hit.caster);

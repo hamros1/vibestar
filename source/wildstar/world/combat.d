@@ -13,7 +13,7 @@ enum shredCooldownMs = 1000;
 enum CastResult : ushort
 {
     ok, unknown = 4, cooldown = 15, invalidSlot = 20, noTarget = 0x5b,
-    friendly = 0x63, facing = 0x65, tooFar = 0x69
+    friendly = 0x63, facing = 0x65, tooFar = 0x69, targetDead = 0x6a, evading = 0x111
 }
 
 struct CastRequest

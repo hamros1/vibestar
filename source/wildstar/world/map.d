@@ -3,7 +3,7 @@ module wildstar.world.map;
 import std.exception : enforce;
 import core.time : MonoTime, seconds, msecs;
 import std.algorithm : min;
-import std.math : cos, sin;
+import std.math : abs, atan2, cos, sin;
 import wildstar.world.combat;
 import wildstar.world.character : Character, CharacterLocation;
 import wildstar.world.creature : CreatureSpawn;
@@ -62,7 +62,9 @@ final class WorldUnit
     const Character character;
     private CharacterLocation currentLocation;
     CharacterLocation location() const @safe { return currentLocation; }
-    const uint health = 1000;
+    enum uint maxHealth = 1000;
+    private uint currentHealth = maxHealth;
+    uint health() const @safe { return currentHealth; }
 
     private enum Phase { loading, spawned, loggingOut }
     private Phase phase;
@@ -213,6 +215,10 @@ final class LocalMap
     private WorldUnit[ulong] units;
     private uint lastUnit;
     private uint lastCast;
+    private ulong simulationTime;
+    private enum meleeReach = 2.5;
+    private enum leashRadius = 20;
+    private enum swingInterval = 2_000;
     private CreatureSpawn[][ushort] creaturesByWorld;
 
     this(CreatureSpawn[] spawns)
@@ -302,7 +308,8 @@ final class LocalMap
     {
         bool visible = (creature.unitId in unit.visibleCreatures) !is null;
         auto radius = visible ? leaveRadius : enterRadius;
-        bool nearby = distanceSquared(unit.location, creature.location) <= radius * radius;
+        bool nearby = creature.life != CreatureSpawn.Life.absent &&
+            distanceSquared(unit.location, creature.location) <= radius * radius;
         if (nearby != visible)
         {
             if (nearby)
@@ -322,10 +329,16 @@ final class LocalMap
     {
         synchronized (this)
         {
-            foreach (world, creatures; creaturesByWorld)
+            simulationTime = milliseconds;
+            foreach (creatures; creaturesByWorld)
                 foreach (ref creature; creatures)
                 {
-                    if (creature.trainingTarget && creature.health < creature.maxHealth &&
+                    if (creature.life != CreatureSpawn.Life.alive)
+                    {
+                        advanceRespawn(creature);
+                        continue;
+                    }
+                    if (creature.trainingTarget && !creature.meleeDamage && creature.health < creature.maxHealth &&
                         MonoTime.currTime >= creature.recoverAt)
                     {
                         creature.health = creature.maxHealth;
@@ -333,13 +346,105 @@ final class LocalMap
                             if (creature.unitId in viewer.visibleCreatures)
                                 viewer.observeHealth(creature.unitId, creature.health);
                     }
-                    if (!creature.wanderRadius) continue;
-                    auto changed = creature.advance(milliseconds);
-                    foreach (unit; units)
-                        if (unit.location.world == world && unit.observeCreature !is null)
-                            updateCreatureVisibility(unit, creature, changed);
+                    bool changed;
+                    if (creature.opponentCharacter || creature.returningHome)
+                        changed = advanceMelee(creature);
+                    else if (creature.wanderRadius)
+                        changed = creature.advance(milliseconds);
+                    else continue;
+                    refreshCreatureVisibility(creature, changed);
                 }
         }
+    }
+
+    private void refreshCreatureVisibility(const ref CreatureSpawn creature, bool movementChanged)
+    {
+        foreach (unit; units)
+            if (unit.location.world == creature.location.world && unit.observeCreature !is null)
+                updateCreatureVisibility(unit, creature, movementChanged);
+    }
+
+    private void advanceRespawn(ref CreatureSpawn creature)
+    {
+        if (simulationTime < creature.lifeDeadline) return;
+        if (creature.life == CreatureSpawn.Life.corpse)
+        {
+            creature.life = CreatureSpawn.Life.absent;
+            creature.lifeDeadline += CreatureSpawn.absentDurationMs;
+            // Forget the old ID and its selections before publishing the replacement.
+            refreshCreatureVisibility(creature, false);
+        }
+        if (simulationTime >= creature.lifeDeadline)
+        {
+            creature.respawn(allocateUnitId(), simulationTime);
+            refreshCreatureVisibility(creature, false);
+        }
+    }
+
+    private bool returnHome(ref CreatureSpawn creature)
+    {
+        creature.opponentCharacter = 0;
+        if (creature.location.position != creature.home.position)
+        {
+            creature.returningHome = true;
+            if (creature.walking && creature.destination == creature.home.position) return false;
+            creature.walkTo(creature.home.position, 4);
+            return true;
+        }
+        creature.walkEnd = 0;
+        creature.returningHome = false;
+        creature.location = creature.home;
+        if (creature.health != creature.maxHealth)
+        {
+            creature.health = creature.maxHealth;
+            foreach (viewer; units)
+                if (creature.unitId in viewer.visibleCreatures)
+                    viewer.observeHealth(creature.unitId, creature.health);
+        }
+        return true;
+    }
+
+    private bool advanceMelee(ref CreatureSpawn creature)
+    {
+        bool changed = creature.sampleWalk(simulationTime);
+        auto opponent = creature.opponentCharacter in units;
+        if (!opponent || creature.returningHome) return returnHome(creature);
+        auto player = *opponent;
+        auto target = player.location;
+        if (target.world != creature.home.world || target.zone != creature.home.zone ||
+            distanceSquared(target, creature.home) > leashRadius * leashRadius ||
+            abs(target.position[1] - creature.home.position[1]) >= meleeReach ||
+            player.health <= 1)
+            return returnHome(creature);
+
+        auto dx = target.position[0] - creature.location.position[0];
+        auto dz = target.position[2] - creature.location.position[2];
+        if (distanceSquared(target, creature.location) > meleeReach * meleeReach)
+        {
+            // These practice spawns walk on their home plane. Replan when the
+            // target moves appreciably so observers can interpolate each leg.
+            auto point = target.position;
+            point[1] = creature.home.position[1];
+            auto previous = creature.destination;
+            if (creature.walking && abs(point[0]-previous[0]) < 0.25 &&
+                abs(point[2]-previous[2]) < 0.25) return false;
+            creature.walkTo(point, 4);
+            return true;
+        }
+        auto facing = dx || dz ? atan2(-dx, -dz) : creature.location.yaw;
+        changed = changed || creature.walking || abs(facing - creature.location.yaw) > 0.01;
+        creature.walkEnd = 0;
+        creature.location.yaw = facing;
+        if (simulationTime >= creature.nextSwing)
+        {
+            creature.nextSwing = simulationTime + swingInterval;
+            player.currentHealth -= min(creature.meleeDamage, player.health - 1);
+            player.observeHealth(player.id, player.health);
+            foreach (viewer; units)
+                if (player.id in viewer.viewers)
+                    viewer.observeHealth(player.id, player.health);
+        }
+        return changed;
     }
 
     void say(WorldUnit speaker, ChatLine line)
@@ -380,7 +485,12 @@ final class LocalMap
             foreach (ref target; creaturesByWorld[caster.location.world])
             {
                 if (target.unitId != request.target) continue;
-                if (!target.trainingTarget) return CastResult.friendly;
+                if (target.life != CreatureSpawn.Life.alive) return CastResult.targetDead;
+                if (!target.trainingTarget && !target.meleeDamage) return CastResult.friendly;
+                if (target.returningHome) return CastResult.evading;
+                if (target.meleeDamage && (caster.location.zone != target.home.zone ||
+                    distanceSquared(caster.location, target.home) > leashRadius * leashRadius))
+                    return CastResult.tooFar;
                 if (distanceSquared(caster.location, target.location) > shredRange * shredRange)
                     return CastResult.tooFar;
                 auto dx = target.location.position[0] - caster.location.position[0];
@@ -390,10 +500,22 @@ final class LocalMap
                 auto now = MonoTime.currTime;
                 if (now < caster.nextCast) return CastResult.cooldown;
                 caster.nextCast = now + shredCooldownMs.msecs;
-                // Training dummies survive at one health and recover after practice.
-                auto damage = min(target.health - 1, shredDamage);
+                // Only the stationary training target has a one-health floor.
+                auto damage = min(target.meleeDamage ? target.health : target.health - 1, shredDamage);
                 target.health -= damage;
-                target.recoverAt = now + 5.seconds;
+                if (!target.health)
+                {
+                    bool wasWalking = target.walking;
+                    target.die(simulationTime);
+                    if (wasWalking) refreshCreatureVisibility(target, true);
+                }
+                else if (target.meleeDamage && !target.opponentCharacter)
+                {
+                    target.opponentCharacter = caster.character.id;
+                    target.nextSwing = simulationTime + swingInterval;
+                }
+                else if (target.trainingTarget)
+                    target.recoverAt = now + 5.seconds;
                 if (++lastCast == 0) ++lastCast;
                 auto hit = CombatHit(lastCast, caster.id, target.unitId, damage, target.health,
                     caster.location, target.location, request);
@@ -428,6 +550,15 @@ final class LocalMap
             auto current = unit.character.id in units;
             if (!current || *current !is unit)
                 return;
+            // Clear ownership before the same character can enter a new session.
+            auto creatures = unit.location.world in creaturesByWorld;
+            if (creatures)
+                foreach (ref creature; *creatures)
+                    if (creature.opponentCharacter == unit.character.id)
+                    {
+                        creature.opponentCharacter = 0;
+                        creature.returningHome = true;
+                    }
             foreach (other; units)
             {
                 if (other.id in unit.viewers)
@@ -489,4 +620,65 @@ unittest
     map.leave(unit);
     map.tick(leg.walkEnd + 2_000);
     assert(events.length == 2);
+}
+
+unittest
+{
+    // Disconnect and re-enter between two simulation ticks. The old fight
+    // must not follow the character into its new visit, even with the same ID.
+    CreatureSpawn spawn;
+    spawn.home = CharacterLocation(3460, [0f, 0f, 0f], 0);
+    spawn.location = spawn.home;
+    spawn.meleeDamage = 25;
+    spawn.health = spawn.maxHealth = 150;
+    auto map = new LocalMap([spawn]);
+    Character character;
+    character.id = 1;
+    character.option.classId = stalkerClass;
+    character.location = CharacterLocation(3460, [0f, 0f, 5f], 0);
+    auto unit = map.enter(character);
+    unit.update(MapRequest(MapAction.ready), (loc) {});
+    map.show(unit, (action, other, movement, reset) {}, (speaker, line) {},
+        (ref const CreatureSpawn c, PeerAction action) {}, (hit, showCast) {}, (id, hp) {});
+    CastRequest castRequest;
+    castRequest.target = map.creaturesByWorld[3460][0].unitId;
+    assert(map.castShred(unit, castRequest) == CastResult.ok);
+    map.tick(100);
+    map.tick(500);
+    assert(map.creaturesByWorld[3460][0].location.position[2] > 0);
+    map.leave(unit);
+    auto next = map.enter(character);
+    map.tick(600);
+    map.tick(3_000);
+    auto bot = map.creaturesByWorld[3460][0];
+    assert(!bot.walking && !bot.returningHome && !bot.opponentCharacter);
+    assert(bot.location == bot.home && bot.health == bot.maxHealth);
+    assert(next.health == next.maxHealth);
+}
+
+unittest
+{
+    // Both deadlines advance even on an empty map. A delayed tick may cross both.
+    CreatureSpawn spawn;
+    spawn.maxHealth = 150;
+    spawn.home = CharacterLocation(3460, [0f, 0f, 0f], 0);
+    spawn.location = CharacterLocation(3460, [3f, 0f, 0f], 0);
+    auto map = new LocalMap([spawn]);
+    auto bot = &map.creaturesByWorld[3460][0];
+    auto first = bot.unitId;
+    bot.die(0);
+    map.tick(3_999);
+    assert(bot.life == CreatureSpawn.Life.corpse && bot.unitId == first);
+    map.tick(4_000);
+    assert(bot.life == CreatureSpawn.Life.absent);
+    map.tick(9_999);
+    assert(bot.life == CreatureSpawn.Life.absent);
+    map.tick(10_000);
+    assert(bot.life == CreatureSpawn.Life.alive && bot.unitId != first);
+    assert(bot.health == 150 && bot.location == bot.home);
+    auto second = bot.unitId;
+    bot.health = 0;
+    bot.die(10_000);
+    map.tick(21_000);
+    assert(bot.life == CreatureSpawn.Life.alive && bot.unitId != second && bot.health == 150);
 }

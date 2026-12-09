@@ -17,6 +17,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 import unittest
 
 
@@ -531,7 +532,7 @@ class AuthSmokeTest(unittest.TestCase):
         with self.world_session() as session:
             self.assertEqual(self.roster(session), ([expected], [1], 1))
 
-    def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=()):
+    def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=(), health=1000):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         unit = entity(32)
         self.assertGreater(unit, 0)
@@ -543,14 +544,16 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual([entity(32) for _ in range(entity(6))], bones[:63])
         self.assertEqual(entity(3 + 8 + 14 + 8), 0)
         self.assertEqual(entity(5), 2)
-        self.assertEqual((entity(5), entity(2), entity(32)), (0, 0, 1000))
+        self.assertEqual((entity(5), entity(2), entity(32)), (0, 0, health))
         self.assertEqual((entity(5), entity(2), entity(32)), (10, 0, level))
         self.assertEqual((entity(32), entity(5)), (sender_time, 2 + len(motion)))
         self.assertEqual((entity(5), entity(96), entity(1)), (2, float_bits(*position), 0))
         self.assertEqual((entity(5), entity(96), entity(1)), (14, float_bits(yaw, 0, 0), 0))
         for kind, value, width in motion:
             self.assertEqual((entity(5), entity(width)), (kind, value))
-        self.assertEqual(entity(8 + 7 + 9 + 32), 0)
+        self.assertEqual((entity(8), entity(8), entity(32), entity(32)),
+                         (1, 7, float_bits(1000), float_bits(1000)))
+        self.assertEqual(entity(7 + 9 + 32), 0)
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
@@ -581,11 +584,11 @@ class AuthSmokeTest(unittest.TestCase):
         return unit
 
     def assert_peer_appears(self, client, unit, record, position=START_POSITION, yaw=START_YAW,
-                            sender_time=0, motion=()):
+                            sender_time=0, motion=(), health=1000):
         opcode, body = client.receive()
         self.assertEqual(opcode, 0x262)
         self.assertEqual(self.assert_unit_create(BitFields(body).read, record, position, yaw,
-                                                 sender_time, motion), unit)
+                                                 sender_time, motion, health), unit)
         self.assertEqual(client.receive(), (0x8b8, struct.pack("<IB", unit, record[7])))
 
     def assert_peer_moves(self, client, unit, clock, reset, commands):
@@ -1152,6 +1155,185 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual([b.receive() for _ in range(5)], hit)
             self.assertEqual([op for op, body in hit], [0x7ff, 0x7f4, 0x247, 0x937, 0x7fe])
             self.assertEqual(hit[3][1], struct.pack("<IIB", target, 175, 0))
+
+    def test_melee_retaliation_and_leash(self):
+        seed = (ROOT / "sql/local_practice_bot.sql").read_text()
+        # Exercise the upgrade on realms that already seeded the old scenery creature.
+        mysql("INSERT INTO creature_template (id, creature_id, display_id, faction, level, health) "
+              "VALUES (50868, 50868, 21322, 233, 1, 150)", self.database)
+        mysql(seed, self.database)
+        mysql(seed, self.database)
+        home = (34, START_POSITION[1], START_POSITION[2])
+        mysql(f"UPDATE creature_spawn SET x={home[0]},y={home[1]},z={home[2]} WHERE id=3",
+              self.database)
+        self.stop()
+        self.start()
+        password = "observer password"
+        self.create_account("observer@example.test", password)
+
+        def ready(client):
+            self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
+
+        def spawn(client):
+            op, body = client.receive()
+            self.assertEqual(op, 0x262)
+            read = BitFields(body).read
+            unit = read(32)
+            self.assertEqual((read(6), read(18)), (0, 39994))
+            return unit
+
+        with self.world_session() as a, self.world_session("observer@example.test", password) as b:
+            status, char_id = self.create(a, "Sparring Pilot")
+            self.assertEqual(status, 3)
+            mysql(f"UPDATE characters SET class=5 WHERE id={char_id}", self.database)
+            self.assertEqual(self.create(b, "Sector Scout")[0], 3)
+            attacker, observer = self.roster(a)[0][0], self.roster(b)[0][0]
+            aid = self.assert_arrival(a, attacker)
+            self.assertEqual([a.receive()[0] for _ in range(3)], [0x111, 0x1a0, 0x19d])
+            ready(a)
+            bot = spawn(a)
+            a.send(0x635, struct.pack("<I", aid), map_message=True)
+            bid = self.assert_arrival(b, observer)
+            ready(b)
+            self.assert_peer_appears(a, bid, observer)
+            self.assert_peer_appears(b, aid, attacker)
+            self.assertEqual(spawn(b), bot)
+
+            def shared(opcode):
+                op, body = a.receive()
+                self.assertEqual(op, opcode)
+                self.assertEqual(b.receive(), (op, body))
+                return body
+
+            def bot_movement(walking):
+                read = BitFields(shared(0x638)).read
+                self.assertEqual(read(32), bot)
+                read(32)
+                self.assertEqual((read(1), read(1), read(5)), (0, 1, 4))
+                self.assertEqual(read(5), 0)
+                read(32)
+                self.assertEqual(read(5), 14)
+                read(97)
+                self.assertEqual((read(5), read(32)), (24, 2 if walking else 0))
+                if walking:
+                    self.assertEqual((read(5), read(10)), (3, 2))
+                    read(64 + 96)  # timestamps and starting position
+                else:
+                    self.assertEqual(read(5), 2)
+                return struct.unpack("<3f", read(96).to_bytes(12, "little"))
+
+            a.send(0x185, struct.pack("<I", bot), map_message=True)
+            a.send(0x4db, struct.pack("<HIB", 0, aid, 1), map_message=True)
+            for op in (0x7ff, 0x7f4, 0x247):
+                shared(op)
+            self.assertEqual(shared(0x937), struct.pack("<IIB", bot, 125, 0))
+            shared(0x7fe)
+            self.assertEqual(a.receive()[0], 0x804)
+            self.assertLess(math.dist(bot_movement(True), START_POSITION), 0.01)
+            self.assertLessEqual(math.dist(bot_movement(False), START_POSITION), 2.5)
+            for hp in (975, 950):
+                self.assertEqual(a.receive(), (0x92f, struct.pack("<II", aid, hp) + bytes(3)))
+                self.assertEqual(b.receive(), (0x937, struct.pack("<IIB", aid, hp, 0)))
+
+            # Escape the leash while both clients can still see the entire return.
+            escape = (2, float_bits(70, *home[1:]), 97)
+            a.send(0x637, movement(escape), map_message=True)
+            self.assert_peer_moves(b, aid, 1000, True, [(0, 1200, 32), escape])
+            self.assertLess(math.dist(bot_movement(True), home), 0.001)
+            self.assertEqual(shared(0x937), struct.pack("<IIB", bot, 150, 0))
+            self.assertLess(math.dist(bot_movement(False), home), 0.001)
+
+    def test_practice_bot_death_and_respawn(self):
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        home = (34, *START_POSITION[1:])
+        mysql(f"UPDATE creature_spawn SET x=34,y={home[1]},z={home[2]} WHERE id=3", self.database)
+        self.stop()
+        self.start()
+        self.create_account("observer@example.test", "observer password")
+
+        def bot_create(client, health):
+            op, body = client.receive()
+            self.assertEqual(op, 0x262)
+            read = BitFields(body).read
+            unit = read(32)
+            self.assertEqual((read(6), read(18)), (0, 39994))
+            read(16)  # objective and unit flags
+            self.assertEqual((read(5), read(5), read(2), read(32)), (2, 0, 0, health))
+            read(5+2+32+32)  # level stat and movement clock
+            self.assertEqual((read(5), read(5)), (2, 2))
+            position = struct.unpack("<3f", read(96).to_bytes(12, "little"))
+            return unit, position
+
+        def press(client, target):
+            client.send(0x4db, struct.pack("<HIB", 0, target, 1), map_message=True)
+
+        def rejected(client, target, reason):
+            press(client, target)
+            op, body = client.receive()
+            self.assertEqual(op, 0x7fc)
+            read = BitFields(body).read
+            self.assertEqual((read(32), read(18), read(9)), (0, 38765, reason))
+
+        with self.world_session() as a, self.world_session("observer@example.test", "observer password") as b:
+            status, char_id = self.create(a, "Sparring Pilot")
+            self.assertEqual(status, 3)
+            mysql(f"UPDATE characters SET class=5 WHERE id={char_id}", self.database)
+            self.assertEqual(self.create(b, "Sector Scout")[0], 3)
+            attacker, observer = self.roster(a)[0][0], self.roster(b)[0][0]
+            aid = self.assert_arrival(a, attacker)
+            self.assertEqual([a.receive()[0] for _ in range(3)], [0x111, 0x1a0, 0x19d])
+            ready = struct.pack("<H", 5966)
+            self.assertEqual(a(0xf2, ready, map_message=True)[0], 0x61)
+            bot, pos = bot_create(a, 150)
+            self.assertLess(math.dist(pos, home), 0.001)
+            bid = self.assert_arrival(b, observer)  # stays loading until after the kill
+            a.send(0x185, struct.pack("<I", bot), map_message=True)
+            attacker_health = 1000
+            for hp in range(125, -1, -25):
+                if hp != 125:
+                    time.sleep(1.05)  # Shred cooldown
+                press(a, aid)
+                op, body = a.receive()
+                while op in (0x638, 0x92f):  # chase and retaliation between casts
+                    if op == 0x92f:
+                        unit, attacker_health = struct.unpack_from("<II", body)
+                        self.assertEqual(unit, aid)
+                    op, body = a.receive()
+                self.assertEqual(op, 0x7ff)
+                self.assertEqual(a.receive()[0], 0x7f4)
+                op, body = a.receive()
+                self.assertEqual(op, 0x247)
+                read = BitFields(body).read
+                self.assertEqual((read(6), read(32), read(32)), (3, 25, 25))
+                read(4*32+1)
+                self.assertEqual(read(1), int(hp == 0))
+                self.assertEqual(a.receive(), (0x937, struct.pack("<IIB", bot, hp, hp == 0)))
+                self.assertEqual(a.receive()[0], 0x7fe)
+                if hp == 0:
+                    death = (0x88c, struct.pack("<IBI", bot, 1, 0))
+                    self.assertEqual(a.receive(), death)
+                self.assertEqual(a.receive()[0], 0x804)
+            rejected(a, aid, 0x6a)  # corpse cannot take another hit
+            self.assertEqual(b(0xf2, ready, map_message=True)[0], 0x61)
+            self.assert_peer_appears(a, bid, observer)
+            self.assert_peer_appears(b, aid, attacker, health=attacker_health)
+            corpse, pos = bot_create(b, 0)
+            self.assertEqual(corpse, bot)
+            self.assertGreater(math.dist(pos, home), 0.5)
+            self.assertEqual(b.receive(), death)
+            for client in (a, b):
+                client.peer.settimeout(12)
+                self.assertEqual(client.receive(), (0x355, struct.pack("<IB", bot, 0)))
+            rejected(a, aid, 0x5b)  # despawn cleared the selection
+            replacement, pos = bot_create(a, 150)
+            self.assertNotEqual(replacement, bot)
+            self.assertLess(math.dist(pos, home), 0.001)
+            self.assertEqual(bot_create(b, 150), (replacement, pos))
+            rejected(a, bot, 0x5b)  # old runtime ID cannot address the new life
+            press(a, replacement)
+            for op in (0x7ff, 0x7f4, 0x247):
+                self.assertEqual(a.receive()[0], op)
+            self.assertEqual(a.receive(), (0x937, struct.pack("<IIB", replacement, 125, 0)))
 
     def test_world_entry(self):
         with self.world_session() as client:

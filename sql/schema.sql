@@ -82,3 +82,9 @@ CREATE TABLE IF NOT EXISTS creature_training_target (
     template_id INT UNSIGNED PRIMARY KEY,
     FOREIGN KEY (template_id) REFERENCES creature_template(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS creature_melee (
+    template_id INT UNSIGNED PRIMARY KEY,
+    damage SMALLINT UNSIGNED NOT NULL CHECK (damage > 0),
+    FOREIGN KEY (template_id) REFERENCES creature_template(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

@@ -220,17 +220,20 @@ private struct UserSession
 
     private void observeHit(const ref CombatHit hit, bool showCast)
     {
-        if (!showCast)
-            return observeHealth(hit.target, hit.health);
-        if (unit.id == hit.caster && hit.request.hasClientId)
-            outbox.send(castConfirmed(hit));
-        foreach (frame; shredHit(hit)) outbox.send(frame);
+        if (showCast)
+        {
+            if (unit.id == hit.caster && hit.request.hasClientId)
+                outbox.send(castConfirmed(hit));
+            foreach (frame; shredHit(hit)) outbox.send(frame);
+        }
+        else observeHealth(hit.target, hit.health);
+        if (!hit.health) outbox.send(creatureDeathState(hit.target));
         if (unit.id == hit.caster) outbox.send(shredCooldown());
     }
 
     private void observeHealth(uint id, uint health)
     {
-        outbox.send(healthChanged(id, health));
+        outbox.send(id == unit.id ? playerHealthChanged(id, health) : healthChanged(id, health));
     }
 
     private void observeCreature(const ref CreatureSpawn creature, PeerAction action)
@@ -239,7 +242,9 @@ private struct UserSession
         {
             case PeerAction.appeared:
                 outbox.send(creatureUnitCreate(creature));
-                if (creature.walking) outbox.send(creatureMovement(creature));
+                if (creature.life == CreatureSpawn.Life.corpse)
+                    outbox.send(creatureDeathState(creature.unitId));
+                else if (creature.walking) outbox.send(creatureMovement(creature));
                 break;
             case PeerAction.moved:
                 outbox.send(creatureMovement(creature));

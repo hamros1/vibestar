@@ -40,7 +40,7 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!8(0); // premium tier
     b.put!14(0); // title
     writeUnitState(b, player.location, player.health, 1, c.option.faction, 0,
-        player.senderTime, player.activeMotion);
+        player.senderTime, player.activeMotion, player.maxHealth);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -53,7 +53,7 @@ ubyte[] creatureUnitCreate(const ref CreatureSpawn creature)
     b.put!8(0); // quest objective index
     writeUnitState(b, creature.location, creature.health, creature.level, creature.faction,
         creature.displayId, cast(uint)creature.sampleTime, null,
-        creature.trainingTarget ? creature.maxHealth : 0);
+        creature.trainingTarget || creature.meleeDamage ? creature.maxHealth : 0);
     return encodeFrame(0x0262, b.bytes);
 }
 
