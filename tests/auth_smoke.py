@@ -162,6 +162,27 @@ def movement(*commands, clock=1000):
     return batch.bytes()
 
 
+def send_say(client, slot, text, channel=4, tag=0x0b, channel_id=0):
+    bits = BitFields()
+    bits.write(channel, 14)
+    bits.write(channel_id, 64)
+    encoded = wide(text)
+    bits.write(int.from_bytes(encoded, "little"), 8 * len(encoded))
+    bits.write(0, 5)  # plain text
+    bits.write(slot, 16)
+    body = bits.bytes()
+    client.send(0x38c, struct.pack("<BIH", tag, len(body) + 6, 0x1c3) + body)
+
+
+def send_whisper(client, slot, target, text, realm="", account=False, tag=0x0b):
+    tail = BitFields()
+    tail.write(0, 5)  # plain text
+    tail.write(slot, 16)
+    tail.write(account, 1)
+    body = wide(target) + wide(realm) + wide(text) + tail.bytes()
+    client.send(0x38c, struct.pack("<BIH", tag, len(body) + 6, 0x1d4) + body)
+
+
 class WorldClient:
     def __init__(self, peer, stream, key):
         self.peer, self.stream, self.key = peer, stream, key
@@ -221,12 +242,15 @@ class AuthSmokeTest(unittest.TestCase):
             setattr(self, field, ("127.0.0.1", int(match[1])))
         return process
 
-    def start(self, creation_table=None):
+    def start(self, creation_table=None, two_workers=False):
         args = [WORLD, "--world-port", "0", "--realm-name", REALM_NAME]
         if not os.environ.get("WILDSTAR_TEST_STANDALONE"):
             self.worker_name = self.database
             self.start_worker()
             args.extend(["--connect-worker", self.worker_name])
+            if two_workers:
+                self.start_private_worker()
+                args.extend(["--private-worker", self.worker_name + "_private"])
         if creation_table:
             args.extend(["--creation-table", creation_table])
         self.launch(args, ["world"])
@@ -235,6 +259,10 @@ class AuthSmokeTest(unittest.TestCase):
     def start_worker(self):
         self.worker_process = self.launch([WORLD, "--worker", self.worker_name], [])
         self.assertIn("World worker listening", self.worker_process.stdout.readline())
+
+    def start_private_worker(self):
+        self.private_worker = self.launch([WORLD, "--worker", self.worker_name + "_private", "--private-instance"], [])
+        self.assertIn("World worker listening", self.private_worker.stdout.readline())
 
     def start_auth(self):
         self.auth_process = self.launch([AUTH, "--port", "0", "--sts-port", "0",
@@ -565,9 +593,10 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
-    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=()):
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False):
         char_id, name, sex, race, cls, faction, level, path, bones = record
-        client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
+        if not transfer:
+            client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
         opcodes, bodies = zip(*(client.receive() for _ in range(8)))
         self.assertEqual(opcodes, (0xad, 0x262, 0x19b, 0x8b8, 0xf1, 0x636, 0x25e, 0x6bc))
         enter, entity, owner, unit_path, settings, control, state, paths = [BitFields(b).read for b in bodies]
@@ -887,17 +916,6 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertLess(b.size - b.offset, 8)
 
     def test_local_say(self):
-        def send(client, slot, text, channel=4, tag=0x0b, channel_id=0):
-            bits = BitFields()
-            bits.write(channel, 14)
-            bits.write(channel_id, 64)
-            encoded = wide(text)
-            bits.write(int.from_bytes(encoded, "little"), 8 * len(encoded))
-            bits.write(0, 5)  # plain text
-            bits.write(slot, 16)
-            body = bits.bytes()
-            client.send(0x38c, struct.pack("<BIH", tag, len(body) + 6, 0x1c3) + body)
-
         def ready(client, unit):
             self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
             client.send(0x635, struct.pack("<I", unit), map_message=True)
@@ -910,76 +928,68 @@ class AuthSmokeTest(unittest.TestCase):
         self.create_account("charlie@example.test", password)
         with (self.world_session() as a, self.world_session("bravo@example.test", password) as b,
               self.world_session("charlie@example.test", password) as c):
-            send(a, 1, "from the roster")
+            send_say(a, 1, "from the roster")
             for client, name in [(a, "Alpha Pilot"), (b, "Bravo Pilot"), (c, "Charlie Pilot")]:
                 self.assertEqual(self.create(client, name)[0], 3)
             alpha, bravo, charlie = (self.roster(client)[0][0] for client in (a, b, c))
             aid, bid, cid = (self.assert_arrival(client, record)
                              for client, record in [(a, alpha), (b, bravo), (c, charlie)])
             ready(a, aid)
-            send(a, 2, "Anyone here?")  # both other clients are still loading
+            send_say(a, 2, "Anyone here?")  # both other clients are still loading
             self.assert_chat_accepted(a, 2, alpha[1], aid)
             move(a, (0, 0, 0), 100)
-            send(a, 3, "At the origin")
+            send_say(a, 3, "At the origin")
             self.assert_chat_accepted(a, 3, alpha[1], aid)
 
-            send(b, 4, "still loading")
+            send_say(b, 4, "still loading")
             ready(b, bid)
             move(b, (0, 0, 155), 100)
-            send(b, 5, "At the boundary")
+            send_say(b, 5, "At the boundary")
             self.assert_chat_accepted(b, 5, bravo[1], bid)
             self.assert_chat_received(a, "At the boundary", bravo, bid)
             ready(c, cid)
             move(c, (0, 0, -155), 100)
-            send(c, 6, "Other side")
+            send_say(c, 6, "Other side")
             self.assert_chat_accepted(c, 6, charlie[1], cid)
             self.assert_chat_received(a, "Other side", charlie, cid)
 
             # Both listeners hear Alpha even though neither has entered visual range.
-            send(a, 7, "other channel", channel=5)
-            send(a, 7, "custom channel", channel_id=1)
-            send(a, 7, "wrong tag", tag=3)
+            send_say(a, 7, "other channel", channel=5)
+            send_say(a, 7, "custom channel", channel_id=1)
+            send_say(a, 7, "wrong tag", tag=3)
             for invalid in ("", "   ", "two\nlines", "a" * 498 + "🚀"):
-                send(a, 7, invalid)
+                send_say(a, 7, invalid)
             line = "Å" * 497 + "🚀"  # 499 UTF-16 code units
-            send(a, 0xbeef, line)
+            send_say(a, 0xbeef, line)
             self.assert_chat_accepted(a, 0xbeef, alpha[1], aid)
             self.assert_chat_received(b, line, alpha, aid)
             self.assert_chat_received(c, line, alpha, aid)
 
             move(c, (1, 0, -155), 200)  # just outside the 3D sphere
-            send(c, 8, "Out of earshot")
+            send_say(c, 8, "Out of earshot")
             self.assert_chat_accepted(c, 8, charlie[1], cid)
-            send(a, 9, "Still there?")
+            send_say(a, 9, "Still there?")
             self.assert_chat_accepted(a, 9, alpha[1], aid)
             self.assert_chat_received(b, "Still there?", alpha, aid)
             move(c, (0, 0, 0), 300)
             self.assert_peer_appears(c, aid, alpha, (0, 0, 0), sender_time=100)
             self.assert_peer_appears(a, cid, charlie, (0, 0, 0), sender_time=300)
-            send(c, 10, "Back in range")
+            send_say(c, 10, "Back in range")
             self.assert_chat_accepted(c, 10, charlie[1], cid)
             self.assert_chat_received(a, "Back in range", charlie, cid)
             self.assert_chat_received(b, "Back in range", charlie, cid)
             self.assertEqual(c(0xbf, b"\x01", map_message=True)[0], 0x92)
             self.assertEqual(c(0xc0, map_message=True), (0x594, b"\x01"))
             self.assertEqual(a.receive(), (0x355, struct.pack("<IB", cid, 0)))
-            send(c, 11, "back at roster")
-            send(b, 11, "Still here")
+            send_say(c, 11, "back at roster")
+            send_say(b, 11, "Still here")
             self.assert_chat_accepted(b, 11, bravo[1], bid)
             self.assert_chat_received(a, "Still here", bravo, bid)
             self.roster(c, {charlie[0]: ((0, 0, 0), START_YAW, 0)})
 
     def test_realm_whisper(self):
-        def send(client, slot, target, text, realm="", account=False, tag=0x0b):
-            tail = BitFields()
-            tail.write(0, 5)  # plain text
-            tail.write(slot, 16)
-            tail.write(account, 1)
-            body = wide(target) + wide(realm) + wide(text) + tail.bytes()
-            client.send(0x38c, struct.pack("<BIH", tag, len(body) + 6, 0x1d4) + body)
-
         def fails(client, slot, name, **options):
-            send(client, slot, name, "Private message", **options)
+            send_whisper(client, slot, name, "Private message", **options)
             op, body = client.receive()
             self.assertEqual(op, 0x1d9)
             bits = BitFields(body)
@@ -995,7 +1005,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.create_account("observer@example.test", password)
         with (self.world_session() as a, self.world_session("bravo@example.test", password) as b,
               self.world_session("observer@example.test", password) as observer):
-            send(a, 1, "Bravo Pilöt", "from roster")
+            send_whisper(a, 1, "Bravo Pilöt", "from roster")
             for client, name in [(a, "Alpha Pilot"), (b, "Bravo Pilöt"), (b, "Bravo Scout"),
                                  (observer, "Nearby Observer")]:
                 self.assertEqual(self.create(client, name)[0], 3)
@@ -1015,20 +1025,20 @@ class AuthSmokeTest(unittest.TestCase):
             self.assert_peer_appears(observer, aid, alpha)
 
             bid = self.assert_arrival(b, bravo, world=42, position=far, yaw=0)
-            send(b, 2, alpha[1], "from loading")
+            send_whisper(b, 2, alpha[1], "from loading")
             fails(a, 3, bravo[1])
             ready(b)
             fails(a, 4, "Unknown Pilot")
             fails(a, 5, bravo[1], realm="Another Realm")
             fails(a, 6, bravo[1], account=True)
             fails(a, 7, alpha[1])
-            send(a, 8, bravo[1], "wrong tag", tag=3)
-            send(a, 8, bravo[1], "a" * 498 + "🚀")
+            send_whisper(a, 8, bravo[1], "wrong tag", tag=3)
+            send_whisper(a, 8, bravo[1], "a" * 498 + "🚀")
             line = "Å" * 497 + "🚀"
-            send(a, 0xbeef, "BRAVO PILÖT", line, realm=REALM_NAME.lower())
+            send_whisper(a, 0xbeef, "BRAVO PILÖT", line, realm=REALM_NAME.lower())
             self.assert_chat_accepted(a, 0xbeef, bravo[1], aid, realm="")
             self.assert_chat_received(b, line, alpha, aid, channel=6)
-            send(b, 9, alpha[1], "Heard you")
+            send_whisper(b, 9, alpha[1], "Heard you")
             self.assert_chat_accepted(b, 9, alpha[1], bid, realm="")
             self.assert_chat_received(a, "Heard you", bravo, bid, channel=6)
 
@@ -1037,7 +1047,7 @@ class AuthSmokeTest(unittest.TestCase):
             sid = self.assert_arrival(b, scout, position=far, yaw=0)
             ready(b)
             fails(a, 10, bravo[1])
-            send(a, 11, scout[1], "Hello Scout")
+            send_whisper(a, 11, scout[1], "Hello Scout")
             self.assert_chat_accepted(a, 11, scout[1], aid, realm="")
             self.assert_chat_received(b, "Hello Scout", alpha, aid, channel=6)
             b.peer.shutdown(socket.SHUT_WR)
@@ -1049,7 +1059,7 @@ class AuthSmokeTest(unittest.TestCase):
                 new_sid = self.assert_arrival(reconnected, scout, position=far, yaw=0)
                 self.assertNotEqual(sid, new_sid)
                 ready(reconnected)
-                send(reconnected, 14, alpha[1], "Back online")
+                send_whisper(reconnected, 14, alpha[1], "Back online")
                 self.assert_chat_accepted(reconnected, 14, alpha[1], new_sid, realm="")
                 self.assert_chat_received(a, "Back online", scout, new_sid, channel=6)
 
@@ -1594,6 +1604,96 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(second.stream.read(1), b"")
             self.assertNotEqual(self.assert_arrival(first, record), unit)
             self.assertEqual(first(0xf2, bytes(2), map_message=True), (0x61, b""))
+
+    @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires two World workers")
+    def test_instance_portal_round_trip(self):
+        self.stop()
+        self.start(two_workers=True)
+        other = "observer@example.test"
+        self.create_account(other, PASSWORD)
+        position = (145, -882, -417)
+        private_notice = "Entered the private test instance."
+        public_notice = "Returned to the public instance."
+        offline_notice = "The destination instance is offline."
+
+        def notice(client, text):
+            self.assert_chat_received(client, text, (0, ""), 0, channel=2)
+
+        def ready(client, unit, text=None):
+            self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+            if text:
+                notice(client, text)
+
+        def portal(client, record, unit):
+            send_say(client, 1, "!portal")
+            self.assert_chat_accepted(client, 1, record[1], unit)
+
+        def destroyed(client, unit):
+            self.assertEqual(client.receive(), (0x355, struct.pack("<IB", unit, 0)))
+
+        with self.world_session() as a, self.world_session(other, PASSWORD) as b:
+            self.create(a, "Alpha Pilot")
+            self.create(b, "Bravo Pilot")
+            alpha, = self.roster(a)[0]
+            bravo, = self.roster(b)[0]
+            for record in [alpha, bravo]:
+                mysql(f"INSERT INTO character_locations VALUES ({record[0]},3460,5966,145,-882,-417,0)",
+                      self.database)
+            guid = int(mysql(f"INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) "
+                             f"VALUES ({alpha[0]},3,123,7); SELECT LAST_INSERT_ID()", self.database))
+            bag = [(guid, 123, 3, 7)]
+            aid = self.assert_arrival(a, alpha, position=position, yaw=0, bag=bag)
+            bid = self.assert_arrival(b, bravo, position=position, yaw=0)
+            ready(a, aid)
+            ready(b, bid)
+            self.assert_peer_appears(a, bid, bravo, position, 0)
+            self.assert_peer_appears(b, aid, alpha, position, 0)
+
+            def cross(to_private):
+                portal(a, alpha, aid)
+                if to_private:
+                    destroyed(a, bid)
+                    destroyed(b, aid)
+                self.assertEqual(a.receive(), (0x639, b""))
+                arriving = self.assert_arrival(a, alpha, position=position, yaw=0, bag=bag, transfer=True)
+                ready(a, arriving, private_notice if to_private else public_notice)
+                if not to_private:
+                    self.assert_peer_appears(a, bid, bravo, position, 0)
+                    self.assert_peer_appears(b, arriving, alpha, position, 0)
+                return arriving
+
+            aid = cross(True)
+            send_say(a, 2, "Private room")
+            self.assert_chat_accepted(a, 2, alpha[1], aid)
+            send_whisper(a, 3, bravo[1], "Across instances")
+            self.assert_chat_accepted(a, 3, bravo[1], aid, realm="")
+            self.assert_chat_received(b, "Across instances", alpha, 0, channel=6)
+            send_whisper(b, 4, alpha[1], "Still here")
+            self.assert_chat_received(a, "Still here", bravo, 0, channel=6)
+            self.assert_chat_accepted(b, 4, alpha[1], bid, realm="")
+            aid = cross(False)
+            aid = cross(True)
+
+            self.private_worker.kill()
+            self.private_worker.communicate(timeout=5)
+            self.processes.remove(self.private_worker)
+            self.assertEqual(a.stream.read(1), b"")
+            portal(b, bravo, bid)
+            notice(b, offline_notice)
+            send_say(b, 5, "Public room still running")
+            self.assert_chat_accepted(b, 5, bravo[1], bid)
+            with self.world_session() as reconnect:
+                self.assertEqual(reconnect(0x7dd, struct.pack("<Q", alpha[0])), (0x162, b"\x02"))
+                self.start_private_worker()
+                aid = self.assert_arrival(reconnect, alpha, position=position, yaw=0, bag=bag)
+                ready(reconnect, aid, private_notice)
+                portal(reconnect, alpha, aid)
+                self.assertEqual(reconnect.receive(), (0x639, b""))
+                aid = self.assert_arrival(reconnect, alpha, position=position, yaw=0, bag=bag, transfer=True)
+                ready(reconnect, aid, public_notice)
+                self.assert_peer_appears(b, aid, alpha, position, 0)
+                self.assert_peer_appears(reconnect, bid, bravo, position, 0)
 
     @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires a separate World worker")
     def test_worker_restart_preserves_user_listener(self):

@@ -5,10 +5,10 @@ import std.exception : enforce;
 import std.traits : isIntegral, isFloatingPoint, isDynamicArray, isStaticArray;
 import wildstar.world.port : Arrival;
 
-/// Version 1 visit messages. Numbers are little endian; arrays have a uint length.
+/// Version 2 visit messages. Numbers are little endian; arrays have a uint length.
 /// Structures are encoded field by field, without compiler padding or pointers.
-enum Message : ushort { open = 1, input, leave, reply, frame, arrived, location, death, revive, loot, end }
-enum protocolVersion = 1u;
+enum Message : ushort { open = 1, input, leave, reply, frame, arrived, location, death, revive, loot, end, reserve, depart }
+enum protocolVersion = 2u;
 
 struct VisitHello
 {

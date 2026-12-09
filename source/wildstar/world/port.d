@@ -3,7 +3,7 @@ module wildstar.world.port;
 import wildstar.protocol.frame : Packet;
 import wildstar.world.character : Character, CharacterLocation;
 import wildstar.world.loot : BagItem, GroundLoot, Pickup;
-import wildstar.world.map : MapEvent;
+import wildstar.world.map : MapEvent, WorldUnit;
 
 /// Immutable character data supplied by User when it reserves a visit.
 struct Arrival
@@ -11,6 +11,8 @@ struct Arrival
     Character character;
     BagItem[] bag;
     string realmName;
+    uint health = WorldUnit.maxHealth;
+    bool portalEnabled;
 }
 
 interface VisitHost
@@ -27,6 +29,7 @@ interface WorldVisit
 {
     uint id();
     MapEvent input(Packet packet);
+    uint depart(); // A positive health value acknowledges release by the source.
     void close();
 }
 
@@ -37,4 +40,12 @@ interface UserEndpoint : VisitHost
     void workerLost();
 }
 
-alias OpenVisit = WorldVisit delegate(Arrival, UserEndpoint);
+/// A reserved worker slot. Opening it transfers ownership to a WorldVisit.
+struct Admission
+{
+    WorldVisit delegate(Arrival, UserEndpoint) enter;
+    void delegate() cancel;
+    void close() { if (cancel !is null) cancel(); }
+}
+
+alias PrepareVisit = Admission delegate(bool privateInstance);

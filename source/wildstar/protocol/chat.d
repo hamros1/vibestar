@@ -13,7 +13,7 @@ import wildstar.realm : LocalRealm;
 enum ubyte realmTag = 0x0b;
 enum ushort chatSend = 0x01c3;
 enum ushort chatWhisper = 0x01d4;
-enum ChatChannel : ushort { say = 4, whisper = 6 }
+enum ChatChannel : ushort { system = 2, say = 4, whisper = 6 }
 private enum maxChatBody = 4096;
 
 struct Whisper

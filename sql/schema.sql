@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS character_locations (
     FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- Absence selects the public copy, including characters saved before instance routing.
+CREATE TABLE IF NOT EXISTS character_private_instance (
+    character_id BIGINT UNSIGNED PRIMARY KEY,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS character_deaths (
     character_id BIGINT UNSIGNED PRIMARY KEY,
     FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE

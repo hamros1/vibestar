@@ -24,11 +24,12 @@ final class SimulationVisit : WorldVisit
     private WorldUnit unit;
     private VisitHost host;
     private string realmName;
+    private bool portalEnabled;
     debug (CombatTrace) private bool[ushort] seenOpcodes;
 
     static WorldVisit open(LocalMap world, Arrival arrival, VisitHost host)
     {
-        auto unit = world.enter(arrival.character);
+        auto unit = world.enter(arrival.character, arrival.health);
         if (!unit) return null;
         scope (failure) world.leave(unit);
         auto visit = new SimulationVisit;
@@ -36,6 +37,7 @@ final class SimulationVisit : WorldVisit
         visit.unit = unit;
         visit.host = host;
         visit.realmName = arrival.realmName;
+        visit.portalEnabled = arrival.portalEnabled;
         foreach (frame; arrivalPackets(unit, LocalRealm.id, arrival.bag)) host.send(frame);
         if (unit.character.option.classId == stalkerClass)
             foreach (frame; starterActionBar(unit.id)) host.send(frame);
@@ -43,6 +45,18 @@ final class SimulationVisit : WorldVisit
     }
 
     override uint id() { return unit.id; }
+
+    override uint depart()
+    {
+        auto health = world.departAtPortal(unit, &host.saveLocation,
+            (id) => host.send(unitDestroyed(id)));
+        if (health)
+        {
+            host.send(endMovementControl());
+            unit = null;
+        }
+        return health;
+    }
 
     override void close()
     {
@@ -142,6 +156,11 @@ final class SimulationVisit : WorldVisit
         else if (tag == realmTag && inner.opcode == chatSend)
         {
             auto line = readSay(inner.body);
+            if (portalEnabled && line.text == "!portal")
+            {
+                host.send(chatAccepted(line.chatId, unit.character.choices.name, realmName, unit.id));
+                return MapEvent.portal;
+            }
             if (line.text.length)
                 world.say(unit, line);
         }

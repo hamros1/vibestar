@@ -9,7 +9,7 @@ import wildstar.world.character : CharacterLocation, CreationCatalog, CreateResu
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
 import wildstar.world.port;
-import wildstar.world.map : MapEvent;
+import wildstar.world.map : MapEvent, WorldUnit;
 import wildstar.world.outbox : WorldOutbox;
 import wildstar.protocol.characters : characterList, creationResult, selectionUnavailable, slotEntitlement;
 import wildstar.protocol.chat : ChatChannel, Whisper, chatAccepted, chatReceived,
@@ -27,17 +27,19 @@ import wildstar.net.transport : handleControl, readFrame, readHello, sendAll;
 final class RealmUser
 {
     private LocalRealm realm;
-    private OpenVisit openVisit;
+    private PrepareVisit prepare;
+    private bool portalEnabled;
     private CreationCatalog catalog;
     private DbConfig database;
 
     private UserSession[string] online;
     private bool[ulong] reserved;
 
-    this(LocalRealm realm, OpenVisit openVisit, DbConfig database, string creationTable)
+    this(LocalRealm realm, PrepareVisit prepare, DbConfig database, string creationTable, bool portalEnabled)
     {
         this.realm = realm;
-        this.openVisit = openVisit;
+        this.prepare = prepare;
+        this.portalEnabled = portalEnabled;
         catalog = CreationCatalog.load(creationTable);
         stderr.writefln("Loaded %s character creation templates from %s", catalog.offered.length,
             creationTable.length ? creationTable : "the development preset");
@@ -73,7 +75,7 @@ final class RealmUser
             if (localRealm && !request.accountWhisper && recipient && *recipient !is speaker)
             {
                 auto message = chatReceived(ChatChannel.whisper, speaker.characterId, speaker.name,
-                    speaker.visit.id, request.line.text);
+                    speaker.privateInstance == (*recipient).privateInstance ? speaker.visit.id : 0, request.line.text);
                 if ((*recipient).outbox.send(message))
                 {
                     speaker.outbox.send(chatAccepted(request.line.chatId, (*recipient).name, "", speaker.visit.id));
@@ -84,13 +86,13 @@ final class RealmUser
         }
     }
 
-    private void release(UserSession session)
+    private void unpublish(UserSession session, bool releaseCharacter = false)
     {
         synchronized (this)
         {
             auto holder = session.name.toLower in online;
             if (holder && *holder is session) online.remove(session.name.toLower);
-            reserved.remove(session.characterId);
+            if (releaseCharacter) reserved.remove(session.characterId);
         }
     }
 
@@ -123,6 +125,7 @@ private final class UserSession : UserEndpoint
     WorldVisit visit;
     ulong characterId;
     string name;
+    bool privateInstance, notifyArrival;
 
     this(RealmUser user, CharacterStore store, Socket peer, string account, ulong key, WorldOutbox outbox)
     {
@@ -163,7 +166,10 @@ private final class UserSession : UserEndpoint
                 return;
             }
         }
-        if (visit.input(packet) == MapEvent.left)
+        auto event = visit.input(packet);
+        if (event == MapEvent.portal)
+            transfer();
+        else if (event == MapEvent.left)
         {
             leaveWorld();
             outbox.send(returnToRoster());
@@ -212,7 +218,14 @@ private final class UserSession : UserEndpoint
                 if (c.id == id && c.option.canSpawn)
                 {
                     name = c.choices.name;
-                    visit = user.openVisit(Arrival(c, characters.inventory(id), user.realm.name), this);
+                    privateInstance = characters.inPrivateInstance(id);
+                    if (privateInstance && !user.portalEnabled) break;
+                    auto slot = user.prepare(privateInstance);
+                    scope (exit) slot.close();
+                    if (slot.enter is null) break;
+                    visit = slot.enter(Arrival(c, characters.inventory(id), user.realm.name,
+                        WorldUnit.maxHealth, user.portalEnabled), this);
+                    notifyArrival = privateInstance;
                     if (visit !is null) return;
                     break;
                 }
@@ -222,7 +235,55 @@ private final class UserSession : UserEndpoint
     }
 
     override void send(ubyte[] frame) { outbox.send(frame); }
-    override void arrived() { user.arrive(this); }
+    private void notice(string text)
+    {
+        send(chatReceived(ChatChannel.system, 0, "", 0, text));
+    }
+
+    private void transfer()
+    {
+        auto destination = user.prepare(!privateInstance);
+        scope (exit) destination.close();
+        if (destination.enter is null)
+        {
+            notice("The destination instance is offline.");
+            return;
+        }
+        auto health = visit.depart();
+        if (!health)
+        {
+            notice("Use the portal beside the Target Dummy in zone 5966 while alive and out of combat.");
+            return;
+        }
+
+        // depart acknowledged the location commit and unit removal. Drain callbacks
+        // before opening the next visit, keeping the character reservation throughout.
+        user.unpublish(this);
+        visit.close();
+        visit = null;
+        foreach (c; characters.list(account, user.realm.id))
+            if (c.id == characterId)
+            {
+                visit = destination.enter(Arrival(c, characters.inventory(c.id), user.realm.name,
+                    health, true), this);
+                enforce(visit !is null, "Destination refused the transfer");
+                privateInstance = !privateInstance;
+                characters.setPrivateInstance(characterId, privateInstance);
+                notifyArrival = true;
+                return;
+            }
+        throw new Exception("Missing character during transfer");
+    }
+
+    override void arrived()
+    {
+        user.arrive(this);
+        if (notifyArrival)
+        {
+            notice(privateInstance ? "Entered the private test instance." : "Returned to the public instance.");
+            notifyArrival = false;
+        }
+    }
 
     override void serviceEvents(void delegate() loop)
     {
@@ -286,7 +347,9 @@ private final class UserSession : UserEndpoint
         if (!characterId) return;
         scope (exit)
         {
-            user.release(this);
+            user.unpublish(this, true);
+            privateInstance = false;
+            notifyArrival = false;
             visit = null;
             characterId = 0;
             name = null;

@@ -86,6 +86,19 @@ final class CharacterStore
         enforce(matched > 0, "Character location has no matching owner and realm");
     }
 
+    bool inPrivateInstance(ulong id)
+    {
+        return db.query!"SELECT character_id FROM character_private_instance WHERE character_id=?"(id).length != 0;
+    }
+
+    void setPrivateInstance(ulong id, bool isPrivate)
+    {
+        if (isPrivate)
+            db.execute!"INSERT INTO character_private_instance (character_id) VALUES (?)"(id);
+        else
+            db.execute!"DELETE FROM character_private_instance WHERE character_id=?"(id);
+    }
+
     BagItem[] inventory(ulong characterId)
     {
         BagItem[] items;

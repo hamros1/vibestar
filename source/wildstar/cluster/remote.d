@@ -23,16 +23,37 @@ final class RemoteVisit : WorldVisit
     private UserEndpoint host;
     private uint unitId;
 
-    static WorldVisit open(string name, Arrival arrival, UserEndpoint host)
+    static Admission reserve(string name, bool privateInstance)
+    {
+        Socket held;
+        try
+        {
+            held = connect("world", name);
+            sendMessage(held, Message.reserve, pack(protocolVersion));
+            enforce(unpack!bool(reply(held)) == privateInstance, "Worker serves a different instance");
+        }
+        catch (Exception e)
+        {
+            if (held !is null) held.close();
+            stderr.writefln("World worker %s unavailable: %s", name, e.msg);
+            return Admission.init;
+        }
+
+        WorldVisit enter(Arrival arrival, UserEndpoint host)
+        {
+            auto commands = held;
+            held = null;
+            return open(commands, arrival, host);
+        }
+        void cancel() { if (held !is null) held.close(); }
+        return Admission(&enter, &cancel);
+    }
+
+    private static WorldVisit open(Socket commands, Arrival arrival, UserEndpoint host)
     {
         auto visit = new RemoteVisit;
         visit.host = host;
-        try { visit.commands = connect("world", name); }
-        catch (SocketException e)
-        {
-            stderr.writefln("World worker unavailable: %s", e.msg);
-            return null;
-        }
+        visit.commands = commands;
         scope (failure) visit.finish();
         auto token = randomUUID().toString;
         auto incoming = listener("events", token);
@@ -99,6 +120,12 @@ final class RemoteVisit : WorldVisit
         if (reader !is null) reader.join();
         commands.close();
         if (events !is null) events.close();
+    }
+
+    override uint depart()
+    {
+        sendMessage(commands, Message.depart);
+        return unpack!uint(reply(commands));
     }
 
     override void close()

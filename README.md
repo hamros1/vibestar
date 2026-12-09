@@ -69,11 +69,25 @@ WildStar follows the dmangos layout of one DUB package with separate server entr
 | `authserver` | [auth/main.d](source/wildstar/auth/main.d) | Account management, STS login, game-token exchange and realm handoff |
 | `worldserver` | [world/main.d](source/wildstar/world/main.d) | Realm listener, User sessions and character storage, live World simulation |
 
-The auth process owns STS, game tokens and the initial realm handoff. One User process routes all visits for the realm to its configured World worker. An established player session continues through an auth restart. User accepts the realm handoff and keeps the player's socket and encryption key from the roster through gameplay and back. User handles character creation, reads the account's roster from MySQL, and passes the selected character to World.
+The auth process owns STS, game tokens and the initial realm handoff. One User process routes the realm's visits to the worker that owns each character's instance. An established player session continues through an auth restart. User accepts the realm handoff and keeps the player's socket and encryption key from the roster through gameplay and back. User handles character creation, reads the account's roster from MySQL, and passes the selected character to World.
 
 World creates a live unit for each visit and owns its unit ID, position, health and loading state. World reports entry and logout events to User, which sends the corresponding client packets on the realm socket. When a movement batch changes the live location, World reports a snapshot to User. User commits the world, zone, coordinates and facing together in MySQL. On logout User releases the unit and resumes roster requests. A disconnect releases the unit and ends the session.
 
-User owns the realm-wide whisper directory and all character writes. World sends movement, death, revival and pickup requests to User over an ordered callback channel. User acknowledges each write after MySQL commits. If the worker exits, active visits disconnect. Players at the roster can still list and create characters. Restarting the worker under the same name restores world entry at the last committed character state.
+User owns the realm-wide whisper directory and all character writes. World sends movement, death, revival and pickup requests to User over an ordered callback channel. User acknowledges each write after MySQL commits. If a worker exits, players visiting that instance disconnect. Players on other workers can continue playing. Players at the roster can still list and create characters. Restarting the worker under the same name restores world entry at the last committed character state.
+
+### Two-worker test portal
+
+Apply `sql/schema.sql` to an existing installation before starting the updated services. Start the public worker, the private worker, and the User listener in separate terminals. Start Auth as usual.
+
+```bash
+./bin/wildstar-world --worker realm1
+./bin/wildstar-world --worker practice --private-instance
+./bin/wildstar-world --connect-worker realm1 --private-worker practice --creation-table /path/to/CharacterCreation.tbl
+```
+
+Stand within eight units of the Target Dummy in world 3460, zone 5966, and type `/say !portal` while alive and out of combat. The portal uses the dummy's location at `(145.397, -881.608, -417.391)` in both copies. A chat message confirms which instance you entered. Use the same command there to return. The private worker hosts one shared test instance with its own creatures and ground loot.
+
+User reserves space on the destination worker, waits for the source to save the position and remove the unit, then starts the new visit on the same connection. Health, facing and inventory carry across. Players can see and hear `/say` only within their instance. Realm whispers work across both. MySQL remembers the selected instance on logout. If its worker is offline at login, character selection becomes available again when the worker restarts. Attempting the portal while the destination is offline keeps the player on the source.
 
 ## Characters
 

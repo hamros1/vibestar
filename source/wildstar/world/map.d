@@ -47,7 +47,7 @@ struct MapRequest
     MovementBatch movement;
 }
 
-enum MapEvent { none, entered, logoutStarted, left }
+enum MapEvent { none, entered, logoutStarted, left, portal }
 
 enum PeerAction { appeared, moved, disappeared }
 private alias ObserveLife = void delegate(WorldUnit);
@@ -245,6 +245,7 @@ final class LocalMap
 {
     private WorldUnit[ulong] units;
     private uint lastUnit;
+    private immutable uint unitLimit;
     private uint lastCast;
     private ulong simulationTime;
     private enum meleeReach = 2.5;
@@ -252,8 +253,12 @@ final class LocalMap
     private enum swingInterval = 2_000;
     private CreatureSpawn[][ushort] creaturesByWorld;
 
-    this(CreatureSpawn[] spawns)
+    this(CreatureSpawn[] spawns, bool privateInstance = false)
     {
+        // Keep stale selection and control IDs from resolving to units on the other worker.
+        enum firstPrivateId = 0x4000_0000u;
+        lastUnit = privateInstance ? firstPrivateId - 1 : 0;
+        unitLimit = privateInstance ? uint.max : firstPrivateId - 1;
         foreach (spawn; spawns)
         {
             spawn.unitId = allocateUnitId();
@@ -326,17 +331,19 @@ final class LocalMap
 
     private uint allocateUnitId()
     {
-        enforce(lastUnit < uint.max, "World unit IDs exhausted");
+        enforce(lastUnit < unitLimit, "World unit IDs exhausted");
         return ++lastUnit;
     }
 
-    WorldUnit enter(Character character)
+    WorldUnit enter(Character character, uint health = WorldUnit.maxHealth)
     {
         synchronized (this)
         {
             if (character.id in units)
                 return null;
             auto unit = new WorldUnit(this, allocateUnitId(), character);
+            enforce(health > 0 && health <= WorldUnit.maxHealth, "Invalid arrival health");
+            if (!character.dead) unit.currentHealth = health;
             units[character.id] = unit;
             return unit;
         }
@@ -683,6 +690,29 @@ final class LocalMap
                 }
     }
 
+    // The test portal shares the Target Dummy's position in both copies.
+    uint departAtPortal(WorldUnit unit, void delegate(CharacterLocation) save,
+        void delegate(uint) removeVisible)
+    {
+        enum portal = CharacterLocation(3460, [145.397f, -881.608f, -417.391f], 0, 5966);
+        synchronized (this)
+        {
+            if (unit.phase != WorldUnit.Phase.spawned || !unit.health || !unit.hasControl ||
+                unit.location.world != portal.world || unit.location.zone != portal.zone ||
+                distanceSquared(unit.location, portal) > 8 * 8 || MonoTime.currTime < unit.nextCast)
+                return 0;
+            foreach (ref creature; creaturesByWorld.get(portal.world, null))
+                if (creature.opponentCharacter == unit.character.id) return 0;
+
+            save(unit.location);
+            foreach (id; unit.viewers.byKey) removeVisible(id);
+            foreach (id; unit.visibleCreatures.byKey) removeVisible(id);
+            foreach (id; unit.visibleLoot.byKey) removeVisible(id);
+            leave(unit);
+            return unit.health;
+        }
+    }
+
     void leave(WorldUnit unit)
     {
         synchronized (this)
@@ -848,4 +878,31 @@ unittest
     assert(events == [LootEvent.appeared, LootEvent.appeared]);
     map.tick(60_000);
     assert(events[$-1] == LootEvent.disappeared && !player.visibleLoot.length && !map.drops.length);
+}
+
+unittest
+{
+    auto map = new LocalMap(null);
+    Character character;
+    character.id = 42;
+    character.location = CharacterLocation(3460, [145f, -882f, -417f], 0, 5966);
+    auto player = map.enter(character, 375);
+    CharacterLocation saved;
+    auto save = (CharacterLocation loc) { saved = loc; };
+    void delegate(uint) removeVisible = (uint id) { assert(false, "Unexpected visible unit"); };
+    assert(!map.departAtPortal(player, save, removeVisible)); // still loading
+    player.update(MapRequest(MapAction.ready), save);
+    player.update(MapRequest(MapAction.controlReceipt, player.controlTicket), save);
+    player.currentLocation.position[2] += 10;
+    assert(!map.departAtPortal(player, save, removeVisible)); // outside the pad
+    player.currentLocation = character.location;
+    player.currentLocation.zone++;
+    assert(!map.departAtPortal(player, save, removeVisible));
+    player.currentLocation = character.location;
+    import std.exception : assertThrown;
+    assertThrown(map.departAtPortal(player, (loc) { throw new Exception("save failed"); }, removeVisible));
+    assert(map.enter(character) is null); // failed save keeps the source authoritative
+    assert(map.departAtPortal(player, save, removeVisible) == 375);
+    assert(saved == character.location);
+    assert(map.enter(character) !is null);
 }

@@ -51,7 +51,7 @@ private final class RemoteHost : VisitHost
     override Pickup collect(GroundLoot d) { return unpack!Pickup(exchange(Message.loot, pack(d))); }
 }
 
-void listenWorker(LocalMap map, string name)
+void listenWorker(LocalMap map, string name, bool privateInstance)
 {
     auto server = listener("world", name);
     scope (exit) server.close();
@@ -60,6 +60,10 @@ void listenWorker(LocalMap map, string name)
     acceptLoop(server, (commands) {
         auto pid = peerPid(commands);
         auto p = readFrame(commands, 5.seconds);
+        enforce(p.opcode == Message.reserve && unpack!uint(p.body) == protocolVersion,
+            "Expected compatible visit reservation");
+        sendMessage(commands, Message.reply, pack(privateInstance));
+        p = readFrame(commands, 15.seconds);
         enforce(p.opcode == Message.open, "Expected worker visit");
         auto hello = unpack!VisitHello(p.body);
         enforce(hello.versionNumber == protocolVersion, "Worker protocol version mismatch");
@@ -79,6 +83,11 @@ void listenWorker(LocalMap map, string name)
         while (true)
         {
             p = nextMessage(commands);
+            if (p.opcode == Message.depart)
+            {
+                sendMessage(commands, Message.reply, pack(visit.depart()));
+                continue;
+            }
             if (p.opcode == Message.leave)
             {
                 visit.close();
