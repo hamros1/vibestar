@@ -5,7 +5,7 @@ import std.bitmanip : littleEndianToNative;
 import std.exception : enforce;
 import wildstar.world.character : CharacterLocation;
 import wildstar.world.creature : CreatureSpawn;
-import wildstar.world.combat : stalkerClass;
+import wildstar.world.combat : stalkerClass, maxSuitPower;
 import wildstar.protocol.loot : writeItem;
 import wildstar.world.loot : GroundLoot, BagItem;
 import wildstar.world.map : WorldUnit, MapRequest, MapAction, MovementCommand;
@@ -41,7 +41,7 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!8(0); // premium tier
     b.put!14(0); // title
     writeUnitState(b, player.location, player.health, player.level, c.option.faction, 0,
-        player.senderTime, player.activeMotion, player.maxHealth);
+        player.senderTime, player.activeMotion, player.maxHealth, c.option.classId == stalkerClass ? player.suitPower : -1);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -69,16 +69,22 @@ ubyte[] groundLootCreate(const ref GroundLoot drop)
 }
 
 private void writeUnitState(ref BitWriter b, CharacterLocation location, uint health, uint level,
-    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0)
+    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, int power = -1)
 {
     b.put!8(0); // unit flags
-    b.put!5(2); // two integer stats
+    b.put!5(power >= 0 ? 3 : 2);
     b.put!5(0); // health stat
     b.put!2(0); // integer
     b.put!32(health);
     b.put!5(10); // level stat
     b.put!2(0);
     b.put!32(level);
+    if (power >= 0)
+    {
+        b.put!5(5); // Resource3
+        b.put!2(1); // float
+        b.putFloat(power);
+    }
     b.put!32(senderTime);
     uint commandCount = 2; // position and facing
     foreach (ref cmd; motion)
@@ -92,12 +98,18 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
     b.put!1(0);
     foreach (ref cmd; motion)
         if (cmd.length) writeCommand(b, cmd);
-    b.put!8(maxHealth ? 1 : 0);
+    b.put!8((maxHealth ? 1 : 0) + (power >= 0 ? 1 : 0));
     if (maxHealth)
     {
         b.put!8(7); // maximum health, base and current property value
         b.putFloat(maxHealth);
         b.putFloat(maxHealth);
+    }
+    if (power >= 0)
+    {
+        b.put!8(12); // ResourceMax3
+        b.putFloat(maxSuitPower);
+        b.putFloat(maxSuitPower);
     }
     b.put!7(0); // item visuals
     b.put!9(0); // active spells

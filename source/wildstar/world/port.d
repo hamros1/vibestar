@@ -3,6 +3,7 @@ module wildstar.world.port;
 import wildstar.protocol.frame : Packet;
 import wildstar.world.character : Character, CharacterLocation;
 import wildstar.world.quest;
+import wildstar.world.combat : ActionSet;
 import wildstar.world.experience;
 import wildstar.world.loot : BagItem, GroundLoot, Pickup;
 import wildstar.world.map : MapEvent, WorldUnit;
@@ -17,6 +18,7 @@ struct Arrival
     bool portalEnabled;
     ulong instanceId; // zero is the public world
     QuestTemplate[] quests;
+    ActionSet actionSet;
 }
 
 interface VisitHost
@@ -26,6 +28,7 @@ interface VisitHost
     void visiblePlayer(ulong characterId, uint unitId); // zero on departure
     void saveLocation(CharacterLocation location);
     bool saveDeath();
+    void saveActionSet(ActionSet set);
     void revive(CharacterLocation location);
     LevelChange[] requestQuest(QuestCommand command);
     LevelChange[] reportKill(CreatureKill kill);

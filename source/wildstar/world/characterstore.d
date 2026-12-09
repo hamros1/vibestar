@@ -8,6 +8,7 @@ import wildstar.world.character;
 import wildstar.world.bag;
 import wildstar.world.loot;
 import wildstar.world.quest;
+import wildstar.world.combat : ActionSet;
 import wildstar.world.experience;
 import wildstar.mysql : MySql, DbError;
 
@@ -258,6 +259,27 @@ final class CharacterStore
     private void setCount(BagItem item)
     {
         db.execute!"UPDATE character_inventory SET stack_count=? WHERE guid=?"(item.count, item.guid);
+    }
+
+    ActionSet actionSet(ulong id)
+    {
+        ActionSet set;
+        auto rows = db.query!"SELECT slots FROM character_action_set WHERE character_id=?"(id);
+        if (!rows.length) return set;
+        auto bytes = cast(const(ubyte)[])rows[0][0];
+        enforce(bytes.length == set.slots.length * uint.sizeof, "Invalid stored action set");
+        foreach (ref slot; set.slots)
+        {
+            slot = littleEndianToNative!uint(bytes[0 .. 4]);
+            bytes = bytes[4 .. $];
+        }
+        return set;
+    }
+
+    void saveActionSet(ulong id, ActionSet set)
+    {
+        db.execute!(`INSERT INTO character_action_set (character_id,slots) VALUES (?,?)
+            ON DUPLICATE KEY UPDATE slots=VALUES(slots)`)(id, blob(set.slots[]));
     }
 
     QuestTemplate[] quests(uint faction)

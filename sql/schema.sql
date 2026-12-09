@@ -200,3 +200,10 @@ CREATE TABLE IF NOT EXISTS quest_reward_xp (
     amount INT UNSIGNED NOT NULL,
     FOREIGN KEY (quest_id) REFERENCES quest_template(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+-- Eight little-endian Spell4Base IDs for the primary class action set; zero is empty.
+CREATE TABLE IF NOT EXISTS character_action_set (
+    character_id BIGINT UNSIGNED PRIMARY KEY,
+    slots BINARY(32) NOT NULL,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

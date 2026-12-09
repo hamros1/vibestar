@@ -32,38 +32,116 @@ CastRequest readCast(Packet packet)
     return request;
 }
 
-/// The ability inventory supplies the spell at bag index zero. The book supplies
-/// its tier, and the active action set puts the ability on the first class button.
-ubyte[][] starterActionBar(uint player)
+enum actionSetRequest = 0xb1;
+
+ubyte[] actionBar(ActionSet set, uint result = 1)
 {
-    BitWriter item;
-    writeItem(item, player, shredBase, 4, 0);
-
-    BitWriter book;
-    book.put!32(1);
-    book.put!18(shredBase);
-    book.put!4(1); // learned tier
-    book.put!3(0); // action set
-
-    BitWriter bar;
-    bar.put!3(0);
-    bar.put!2(1); // unlocked
-    bar.put!6(1); // Ok
-    bar.put!6(1);
-    bar.put!4(4); // spellbook-item shortcut; object ID is the Spell4Base row
-    bar.put!9(4);
-    bar.put!32(0); // slot
-    bar.put!32(shredBase);
-    return [encodeFrame(0x111, item.bytes), encodeFrame(0x1a0, book.bytes), encodeFrame(0x19d, bar.bytes)];
+    BitWriter b;
+    b.put!3(0);
+    b.put!2(1);
+    b.put!6(result);
+    b.put!6(set.slots.length);
+    foreach (slot, base; set.slots)
+    {
+        b.put!4(base ? 4 : 0);
+        b.put!9(base ? 4 : 300);
+        b.put!32(slot);
+        b.put!32(base);
+    }
+    return encodeFrame(0x19d, b.bytes);
 }
 
-ubyte[] castFailed(uint clientId, CastResult result)
+// Build 16042 submits twelve slots. Slots 0–7 hold class abilities.
+uint readActionSet(Packet packet, uint level, out ActionSet set)
+{
+    auto r = BitReader(packet.body);
+    auto count = r.get!4();
+    uint result = count == 12 ? 1 : 0x16;
+    set.slots[] = 0;
+    foreach (i; 0 .. count)
+    {
+        auto base = r.get!32();
+        if (!base) continue;
+        if (base != shredBase && base != impaleBase) result = 3;
+        else if (i >= set.slots.length || level < slotLevels[i]) result = 0x18;
+        else
+        {
+            foreach (bound; set.slots) if (bound == base) result = 0x0d;
+            set.slots[i] = base;
+        }
+    }
+    if (r.get!3() != 0) result = 0x28;
+    foreach (i; 0 .. r.get!5()) // tier changes
+    {
+        uint base = r.get!18(), tier = r.get!8();
+        if ((base != shredBase && base != impaleBase) || tier != 1) result = 0x29;
+    }
+    auto amps = r.get!7();
+    r.skip(amps * 16);
+    if (amps) result = 0x20;
+    enforce(r.remaining < 8, "Unexpected action-set fields");
+    return result;
+}
+
+private ulong abilityGuid(uint player, uint base) @safe
+{
+    return base == shredBase ? player : (1UL << 48) | player;
+}
+
+// The cast request addresses the ability inventory by bag index. Keep it aligned
+// with LAS slots even when the player swaps or removes shortcuts.
+ubyte[][] abilityItems(uint player, ActionSet before, ActionSet after)
+{
+    ubyte[][] frames;
+    foreach (slot, base; before.slots)
+        if (base && after.slots[slot] != base)
+        {
+            BitWriter item;
+            item.put!64(abilityGuid(player, base));
+            item.put!6(0x31);
+            frames ~= encodeFrame(0x148, item.bytes);
+        }
+    foreach (slot, base; after.slots)
+        if (base && before.slots[slot] != base)
+        {
+            BitWriter item;
+            writeItem(item, abilityGuid(player, base), base, 4, cast(uint)slot);
+            frames ~= encodeFrame(0x111, item.bytes);
+        }
+    return frames;
+}
+
+ubyte[][] starterActionBar(uint player, ActionSet set)
+{
+    ActionSet empty;
+    empty.slots[] = 0;
+    BitWriter book;
+    book.put!32(2);
+    foreach (base; [shredBase, impaleBase])
+    {
+        book.put!18(base);
+        book.put!4(1);
+        book.put!3(0);
+    }
+    return abilityItems(player, empty, set) ~ [encodeFrame(0x1a0, book.bytes), actionBar(set)];
+}
+
+ubyte[] castFailed(uint clientId, CastResult result, uint spell)
 {
     BitWriter b;
     b.put!32(clientId);
-    b.put!18(shredSpell);
+    b.put!18(spell);
     b.put!9(result);
     return encodeFrame(0x7fc, b.bytes);
+}
+
+ubyte[] suitPowerChanged(uint unit, uint power)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!5(5); // Resource3
+    b.putFloat(power);
+    return encodeFrame(0x935, b.bytes);
 }
 
 ubyte[] castConfirmed(const ref CombatHit hit)
@@ -71,8 +149,8 @@ ubyte[] castConfirmed(const ref CombatHit hit)
     BitWriter b;
     b.put!32(hit.request.clientId);
     b.put!32(hit.id);
-    b.put!32(hit.target);
-    b.vector(hit.destination.position);
+    b.put!32(hit.impacts[0].target);
+    b.vector(hit.impacts[0].destination.position);
     b.putFloat(hit.origin.yaw);
     b.put!8(0);
     b.put!8(0);
@@ -131,65 +209,87 @@ ubyte[] playerHealthChanged(uint unit, uint health)
     return encodeFrame(0x92f, b.bytes);
 }
 
-ubyte[] shredCooldown()
+ubyte[] abilityCooldown(uint spell, uint milliseconds)
 {
     BitWriter b;
     b.put!3(1); // individual spell
-    b.put!18(shredSpell);
-    b.put!32(shredSpell);
-    b.put!32(shredCooldownMs);
+    b.put!18(spell);
+    b.put!32(spell);
+    b.put!32(milliseconds);
     return encodeFrame(0x804, b.bytes);
 }
 
-ubyte[][] shredHit(const ref CombatHit hit)
+private void writeTelegraphs(ref BitWriter b, const ref CombatHit hit)
+{
+    b.put!8(hit.spell == impaleSpell ? 1 : 0);
+    if (hit.spell == impaleSpell)
+    {
+        b.put!16(2102); // TelegraphDamage for tier-one Impale
+        b.put!32(hit.caster);
+        b.put!8(3);
+        b.vector(hit.origin.position);
+        b.putFloat(hit.origin.yaw);
+        b.putFloat(0);
+    }
+}
+
+ubyte[][] abilityHit(const ref CombatHit hit)
 {
     BitWriter start;
     start.put!32(hit.id);
-    start.put!18(shredSpell);
+    start.put!18(hit.spell);
     start.put!18(0); // root and parent spells
     start.put!18(0);
     start.put!32(hit.caster);
     start.put!16(0);
-    start.put!32(hit.target);
+    start.put!32(hit.impacts[0].target);
     start.vector(hit.origin.position);
     start.putFloat(hit.origin.yaw);
     start.put!8(0); // extra positions
-    start.put!8(0); // telegraphs
+    writeTelegraphs(start, hit);
     start.put!1(1); // player initiated
     start.put!1(0);
 
     BitWriter go;
     go.put!32(hit.id);
     go.put!1(0);
-    go.vector(hit.destination.position);
-    go.put!8(1); // one hit target
-    go.put!32(hit.target);
-    go.put!8(0); // target index
-    go.put!8(1); // primary
-    go.put!16(1); // instances
-    go.put!4(2); // hit
-    go.put!8(0); // persistent effects
-    foreach (i; 0 .. 3) go.put!8(0); // positions, telegraphs, missiles
+    go.vector(hit.impacts[0].destination.position);
+    go.put!8(hit.impacts.length);
+    foreach (i, impact; hit.impacts)
+    {
+        go.put!32(impact.target);
+        go.put!8(i);
+        go.put!8(i == 0 ? 1 : 0);
+        go.put!16(1);
+        go.put!4(2);
+        go.put!8(0);
+    }
+    go.put!8(0); // extra positions
+    writeTelegraphs(go, hit);
+    go.put!8(0); // missiles
     go.put!8(0xff); // final phase
 
-    BitWriter damage;
-    damage.put!6(3); // direct damage
-    damage.put!32(hit.damage);
-    damage.put!32(hit.damage); // before mitigation
-    foreach (i; 0 .. 4) damage.put!32(0); // shield, absorb, overkill, glance
-    damage.put!1(0); // vulnerable
-    damage.put!1(hit.health == 0); // killed
-    damage.put!1(0); // periodic
-    damage.put!3(1); // physical
-    damage.put!8(8); // damage effect
-    damage.put!32(hit.caster);
-    damage.put!32(hit.target);
-    damage.put!18(shredSpell);
-    damage.put!4(2); // normal hit
-
+    auto frames = [encodeFrame(0x7ff, start.bytes), encodeFrame(0x7f4, go.bytes)];
+    foreach (impact; hit.impacts)
+    {
+        BitWriter damage;
+        damage.put!6(3); // direct damage
+        damage.put!32(impact.damage);
+        damage.put!32(impact.damage); // before mitigation
+        foreach (i; 0 .. 4) damage.put!32(0); // shield, absorb, overkill, glance
+        damage.put!1(0); // vulnerable
+        damage.put!1(impact.health == 0); // killed
+        damage.put!1(0); // periodic
+        damage.put!3(1); // physical
+        damage.put!8(8); // damage effect
+        damage.put!32(hit.caster);
+        damage.put!32(impact.target);
+        damage.put!18(hit.spell);
+        damage.put!4(2); // normal hit
+        frames ~= encodeFrame(0x247, damage.bytes);
+        frames ~= healthChanged(impact.target, impact.health);
+    }
     BitWriter finish;
     finish.put!32(hit.id);
-    return [encodeFrame(0x7ff, start.bytes), encodeFrame(0x7f4, go.bytes),
-        encodeFrame(0x247, damage.bytes), healthChanged(hit.target, hit.health),
-        encodeFrame(0x7fe, finish.bytes)];
+    return frames ~ [encodeFrame(0x7fe, finish.bytes)];
 }

@@ -7,7 +7,7 @@ import wildstar.protocol.chat;
 import wildstar.protocol.combat;
 import wildstar.protocol.entry;
 import wildstar.protocol.envelope : openTagged;
-import wildstar.protocol.frame : Packet;
+import wildstar.protocol.frame : Packet, encodeFrame;
 import wildstar.protocol.loot;
 import wildstar.protocol.movement;
 import wildstar.world.combat;
@@ -30,6 +30,7 @@ final class SimulationVisit : WorldVisit
     private bool portalEnabled;
     private QuestTemplate[] quests;
     private uint dialogUnit;
+    private ActionSet actionSet;
     debug (CombatTrace) private bool[ushort] seenOpcodes;
 
     static WorldVisit open(LocalMap world, Arrival arrival, VisitHost host)
@@ -42,11 +43,12 @@ final class SimulationVisit : WorldVisit
         visit.unit = unit;
         visit.host = host;
         visit.quests = arrival.quests;
+        visit.actionSet = arrival.actionSet;
         visit.realmName = arrival.realmName;
         visit.portalEnabled = arrival.portalEnabled;
         foreach (frame; arrivalPackets(unit, LocalRealm.id, arrival.bag)) host.send(frame);
         if (unit.character.option.classId == stalkerClass)
-            foreach (frame; starterActionBar(unit.id)) host.send(frame);
+            foreach (frame; starterActionBar(unit.id, visit.actionSet)) host.send(frame);
         return visit;
     }
 
@@ -139,6 +141,20 @@ final class SimulationVisit : WorldVisit
         }
         else if (inner.opcode == castAtUnit || inner.opcode == castButton)
             handleCast(inner);
+        else if (inner.opcode == actionSetRequest)
+        {
+            ActionSet proposed;
+            auto result = readActionSet(inner, unit.level, proposed);
+            if (result == 1) result = world.actionSetStatus(unit);
+            if (result == 1)
+            {
+                host.saveActionSet(proposed);
+                host.send(encodeFrame(0xb2, [ubyte(1)]));
+                foreach (frame; abilityItems(unit.id, actionSet, proposed)) host.send(frame);
+                actionSet = proposed;
+            }
+            host.send(actionBar(actionSet, result));
+        }
         else if (inner.opcode == 0x015a)
         {
             if (requestsHolocrypt(inner, unit.id))
@@ -182,7 +198,8 @@ final class SimulationVisit : WorldVisit
                 host.arrived();
                 world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth,
                     &observeLife, &observeLoot, &host.saveDeath,
-                    (id, level) => host.send(levelChanged(id, level)));
+                    (id, level) => host.send(levelChanged(id, level)),
+                    (id, power) => host.send(suitPowerChanged(id, power)));
             }
             else if (event == MapEvent.logoutStarted)
                 host.send(logoutCountdown());
@@ -248,11 +265,12 @@ final class SimulationVisit : WorldVisit
     {
         auto request = readCast(packet);
         if (request.released) return;
-        auto result = world.castShred(unit, request, &host.reportKill);
+        auto base = request.slot < actionSet.slots.length ? actionSet.slots[request.slot] : 0;
+        auto result = world.castAbility(unit, request, base, &host.reportKill);
         debug (CombatTrace) stderr.writefln("Cast unit=%s opcode=%04x slot=%s target=%s result=%s",
             unit.id, packet.opcode, request.slot, request.target, result);
         if (result != CastResult.ok)
-            host.send(castFailed(request.clientId, result));
+            host.send(castFailed(request.clientId, result, base == impaleBase ? impaleSpell : shredSpell));
     }
 
     private void observeHit(const ref CombatHit hit, bool showCast)
@@ -261,11 +279,14 @@ final class SimulationVisit : WorldVisit
         {
             if (unit.id == hit.caster && hit.request.hasClientId)
                 host.send(castConfirmed(hit));
-            foreach (frame; shredHit(hit)) host.send(frame);
+            foreach (frame; abilityHit(hit)) host.send(frame);
         }
-        else observeHealth(hit.target, hit.health);
-        if (!hit.health) host.send(unitDeathState(hit.target));
-        if (unit.id == hit.caster) host.send(shredCooldown());
+        foreach (impact; hit.impacts)
+        {
+            if (!showCast) observeHealth(impact.target, impact.health);
+            if (!impact.health) host.send(unitDeathState(impact.target));
+        }
+        if (unit.id == hit.caster) host.send(abilityCooldown(hit.spell, hit.cooldown));
     }
 
     private void observeHealth(uint id, uint health)

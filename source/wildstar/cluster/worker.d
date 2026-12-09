@@ -11,6 +11,7 @@ import wildstar.net.transport : readFrame;
 import wildstar.protocol.frame : Packet, decodeHeader, headerSize;
 import wildstar.world.character : CharacterLocation;
 import wildstar.world.quest;
+import wildstar.world.combat : ActionSet;
 import wildstar.world.experience;
 import wildstar.world.loot : GroundLoot, Pickup;
 import wildstar.world.instances : InstanceMaps;
@@ -55,6 +56,7 @@ private final class RemoteHost : VisitHost
         try { return unpack!bool(exchange(Message.death)); }
         catch (Exception) { return false; }
     }
+    override void saveActionSet(ActionSet set) { exchange(Message.actionSet, pack(set)); }
     override LevelChange[] requestQuest(QuestCommand q) { return unpack!(LevelChange[])(exchange(Message.quest, pack(q))); }
     override LevelChange[] reportKill(CreatureKill k) { return unpack!(LevelChange[])(exchange(Message.kill, pack(k))); }
     override Pickup collect(GroundLoot d) { return unpack!Pickup(exchange(Message.loot, pack(d))); }

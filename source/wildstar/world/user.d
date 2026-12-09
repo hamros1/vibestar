@@ -10,6 +10,7 @@ import wildstar.world.character : Character, InstanceRoute, partyInstanceBit, Ch
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
 import wildstar.world.quest;
+import wildstar.world.combat : ActionSet, stalkerClass;
 import wildstar.world.experience;
 import wildstar.protocol.experience;
 import wildstar.protocol.quest : questJournal, questState, objectiveUpdate;
@@ -387,7 +388,8 @@ private final class UserSession : UserEndpoint
             route = characters.assignInstance(characterId, route.worker);
         quests = characters.quests(character.option.faction);
         visit = slot.enter(Arrival(character, characters.inventory(characterId), user.realm.name,
-            health, user.privateWorkers.length != 0, route.id, quests), this);
+            health, user.privateWorkers.length != 0, route.id, quests,
+            character.option.classId == stalkerClass ? characters.actionSet(characterId) : ActionSet.init), this);
         if (visit !is null) instanceId = route.id;
     }
 
@@ -499,6 +501,8 @@ private final class UserSession : UserEndpoint
         persistence.revive(account, user.realm.id, characterId, location);
         synchronized (user) partyPeer.info.character.location = location;
     }
+
+    override void saveActionSet(ActionSet set) { persistence.saveActionSet(characterId, set); }
 
     override LevelChange[] requestQuest(QuestCommand command)
     {
