@@ -21,7 +21,7 @@ CREATE USER 'wildstar'@'127.0.0.1' IDENTIFIED BY RANDOM PASSWORD;
 GRANT SELECT, INSERT, UPDATE, DELETE ON wildstar.* TO 'wildstar'@'127.0.0.1';
 ```
 
-Both processes read the same database settings. The defaults are `WILDSTAR_DB_HOST=127.0.0.1`, `WILDSTAR_DB_PORT=3306`, `WILDSTAR_DB_USER=wildstar` and `WILDSTAR_DB_NAME=wildstar`. Set `WILDSTAR_DB_PASSWORD` to the application password. To use a Unix socket, set `WILDSTAR_DB_SOCKET` and use a MySQL account authorized for the local socket.
+Auth, User and World read the same database settings. The defaults are `WILDSTAR_DB_HOST=127.0.0.1`, `WILDSTAR_DB_PORT=3306`, `WILDSTAR_DB_USER=wildstar` and `WILDSTAR_DB_NAME=wildstar`. Set `WILDSTAR_DB_PASSWORD` to the application password. To use a Unix socket, set `WILDSTAR_DB_SOCKET` and use a MySQL account authorized for the local socket.
 
 For an existing MySQL installation, run `SOURCE sql/schema.sql` in the emulator database to add the player accounts table. Provision the previous startup login with the same name to retain access to its saved characters.
 
@@ -39,18 +39,17 @@ The command assigns a permanent account ID and stores a random salt and SRP veri
 
 ### Start the realm
 
-Start one world server and one auth server. This Bash example runs World in the background and stops it when Auth exits.
+Run these commands in separate terminals with the database settings exported. Start the World worker first. User serves the roster and forwards gameplay to that worker. Auth supplies the player's realm endpoint.
 
 ```bash
-(
-  ./bin/wildstar-world &
-  world_pid=$!
-  trap 'kill "$world_pid" 2>/dev/null; wait "$world_pid" 2>/dev/null' EXIT
-  ./bin/wildstar-auth
-)
+./bin/wildstar-world --worker realm1
+./bin/wildstar-world --connect-worker realm1 --creation-table /path/to/CharacterCreation.tbl
+./bin/wildstar-auth
 ```
 
-All player endpoints bind to IPv4 loopback. Auth serves STS on 6600 and binary auth on 23115. World listens on 24000. Set `--world-port` and `--realm-name` consistently on both processes. For an ephemeral realm port, start World with `--world-port 0` and pass its printed port to Auth. Use `--sts-port` and `--port` on Auth to change its own ports.
+User and World communicate over named Linux abstract Unix sockets and must run under the same OS user on the same host. The worker name must match on both commands. For single-process development, run `./bin/wildstar-world --creation-table /path/to/CharacterCreation.tbl` to host User and World together.
+
+All player endpoints bind to IPv4 loopback. Auth serves STS on 6600 and binary auth on 23115. User listens on 24000. Set `--world-port` and `--realm-name` consistently on User and Auth. For an ephemeral realm port, start User with `--world-port 0` and pass its printed port to Auth. Use `--sts-port` and `--port` on Auth to change its own ports.
 
 ### Import existing characters
 
@@ -70,9 +69,11 @@ WildStar follows the dmangos layout of one DUB package with separate server entr
 | `authserver` | [auth/main.d](source/wildstar/auth/main.d) | Account management, STS login, game-token exchange and realm handoff |
 | `worldserver` | [world/main.d](source/wildstar/world/main.d) | Realm listener, User sessions and character storage, live World simulation |
 
-The auth process owns STS, game tokens and the initial realm handoff. The world process hosts User and World for one realm. An established player session continues through an auth restart. User accepts the realm handoff and keeps the player's socket and encryption key from the roster through gameplay and back. User handles character creation, reads the account's roster from MySQL, and passes the selected character to World.
+The auth process owns STS, game tokens and the initial realm handoff. One User process routes all visits for the realm to its configured World worker. An established player session continues through an auth restart. User accepts the realm handoff and keeps the player's socket and encryption key from the roster through gameplay and back. User handles character creation, reads the account's roster from MySQL, and passes the selected character to World.
 
 World creates a live unit for each visit and owns its unit ID, position, health and loading state. World reports entry and logout events to User, which sends the corresponding client packets on the realm socket. When a movement batch changes the live location, World reports a snapshot to User. User commits the world, zone, coordinates and facing together in MySQL. On logout User releases the unit and resumes roster requests. A disconnect releases the unit and ends the session.
+
+User owns the realm-wide whisper directory and all character writes. World sends movement, death, revival and pickup requests to User over an ordered callback channel. User acknowledges each write after MySQL commits. If the worker exits, active visits disconnect. Players at the roster can still list and create characters. Restarting the worker under the same name restores world entry at the last committed character state.
 
 ## Characters
 
@@ -80,7 +81,7 @@ Each login has two character slots on the local realm. Create a character with a
 
 Character ownership stays keyed by the normalized login name, including for imported rosters. STS and realm tickets identify each authenticated player by their MySQL account ID.
 
-For a build-16042 client, extract `DB/CharacterCreation.tbl` from the client’s `Patch/ClientData` archive and pass `--creation-table /path/to/CharacterCreation.tbl` on every World startup. The final English client supplies 64 free level-one templates. World logs the number it loaded. A count of one with “the development preset” means World is using ID 1 for headless testing, which causes the retail client’s choices to fail at creation. The roster retains the race, sex, class and faction resolved at creation even if the table changes later.
+For a build-16042 client, extract `DB/CharacterCreation.tbl` from the client’s `Patch/ClientData` archive and pass `--creation-table /path/to/CharacterCreation.tbl` on the User listener. The final English client supplies 64 free level-one templates. User logs the number it loaded. A count of one with “the development preset” means User is using ID 1 for headless testing, which causes the retail client’s choices to fail at creation. The roster retains the race, sex, class and faction resolved at creation even if the table changes later.
 
 Select a character by its permanent roster ID. The server checks its owner and realm, reserves it for the session, and spawns it at its last saved location. Characters without a saved location start at the novice spawn in world 3460. A missing, foreign, or already active character returns a selection failure and leaves the roster available. Logging out returns the player to the roster on the same connection. Disconnecting releases the character even during loading.
 
@@ -118,6 +119,12 @@ For a sparring partner, apply the current schema and `sql/local_practice_bot.sql
 
 To test player death, hit the Servicebot once and stay in melee range. From full health its 40th swing kills the player, and it returns home. The stock death dialog offers the Holocrypt. Choosing it restores 1,000 health and movement control at the local revive point in zone 5966, near `(121.186, -880.526, -448.565)`. Nearby players see the death and revival. User records deaths in MySQL so a player who signs out while dead returns to the dialog. On revival, User saves the new location and clears the death record in one transaction.
 
+### Servicebot loot
+
+Apply `sql/schema.sql` and `sql/local_practice_bot.sql`, then restart World. The character who lands the killing blow gets one **Broken Gears** drop at the kill site. Use **Vacuum Loot** within 16 units to collect it. The ground drop lasts 60 seconds, independently of the corpse and the next spawn.
+
+User saves pickups in `character_inventory` and sends the saved item IDs, bag slots and stack counts on world entry. Broken Gears stack to 100. If all 16 base bag slots are occupied, a pickup can still fill a partial stack. A drop that cannot fit stays on the ground until it expires.
+
 ### Local chat
 
 Type `/say Hello` after entering the world. Players in the same world on the same realm hear plain-text messages from up to 155 units away, measured in three dimensions from the speaker’s current position. This range applies even across zone boundaries. The speaker receives one acknowledgement, including when speaking alone. Each nearby listener receives the line with the speaker’s character name and live unit ID. Lines can contain up to 499 UTF-16 code units. [Local chat protocol and routing](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/Chat/MapChat.cs)
@@ -150,7 +157,7 @@ dub build -c worldserver
 python3 tests/auth_smoke.py -v
 ```
 
-The Python client starts both executables on ephemeral ports and exercises simultaneous SRP logins for separate players, ticket expiry and concurrent redemption, account isolation, character creation, world entry, movement and persistence after restart. It also checks that stopping Auth preserves an established realm session, and that characters imported from SQLite can enter at their saved location. The multiplayer tests decode spawns, movements and removals on both sockets as players cross the visibility thresholds, return to range, log out and disconnect. Retail-client verification is pending.
+The Python suite starts Auth, User and a separate World worker, assigns ephemeral client ports, and exercises simultaneous SRP logins for separate players, ticket expiry and concurrent redemption, account isolation, character creation, world entry, movement and persistence after restart. It also checks that stopping Auth preserves an established realm session, and that characters imported from SQLite can enter at their saved location. The multiplayer tests decode spawns, movements and removals on both sockets as players cross the visibility thresholds, return to range, log out and disconnect. A worker interruption test keeps a roster socket open, kills and restarts only World, and re-enters at the saved position. Set `WILDSTAR_TEST_STANDALONE=1` to run the gameplay suite with User and World in one process.
 
 ## Lessons carried over from dmangos
 

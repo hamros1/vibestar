@@ -93,3 +93,28 @@ CREATE TABLE IF NOT EXISTS creature_melee (
     damage SMALLINT UNSIGNED NOT NULL CHECK (damage > 0),
     FOREIGN KEY (template_id) REFERENCES creature_template(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS creature_loot_template (
+    template_id INT UNSIGNED PRIMARY KEY,
+    item_id INT UNSIGNED NOT NULL CHECK (item_id BETWEEN 1 AND 262143),
+    stack_limit INT UNSIGNED NOT NULL CHECK (stack_limit > 0),
+    quality INT UNSIGNED NOT NULL,
+    FOREIGN KEY (template_id) REFERENCES creature_template(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- Lower GUIDs are reserved for the client's starter equipment and ability items.
+CREATE TABLE IF NOT EXISTS character_inventory (
+    guid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    character_id BIGINT UNSIGNED NOT NULL,
+    bag_slot TINYINT UNSIGNED NOT NULL CHECK (bag_slot < 16),
+    item_id INT UNSIGNED NOT NULL CHECK (item_id BETWEEN 1 AND 262143),
+    stack_count INT UNSIGNED NOT NULL CHECK (stack_count > 0),
+    UNIQUE KEY character_slot (character_id, bag_slot),
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+) ENGINE=InnoDB AUTO_INCREMENT=8589934592;
+
+CREATE TABLE IF NOT EXISTS character_loot_claim (
+    claim_key BINARY(16) PRIMARY KEY,
+    item_guid BIGINT UNSIGNED NOT NULL,
+    FOREIGN KEY (item_guid) REFERENCES character_inventory(guid) ON DELETE CASCADE
+) ENGINE=InnoDB;

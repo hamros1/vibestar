@@ -223,10 +223,18 @@ class AuthSmokeTest(unittest.TestCase):
 
     def start(self, creation_table=None):
         args = [WORLD, "--world-port", "0", "--realm-name", REALM_NAME]
+        if not os.environ.get("WILDSTAR_TEST_STANDALONE"):
+            self.worker_name = self.database
+            self.start_worker()
+            args.extend(["--connect-worker", self.worker_name])
         if creation_table:
             args.extend(["--creation-table", creation_table])
         self.launch(args, ["world"])
         self.start_auth()
+
+    def start_worker(self):
+        self.worker_process = self.launch([WORLD, "--worker", self.worker_name], [])
+        self.assertIn("World worker listening", self.worker_process.stdout.readline())
 
     def start_auth(self):
         self.auth_process = self.launch([AUTH, "--port", "0", "--sts-port", "0",
@@ -557,7 +565,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
-    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000):
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=()):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
         opcodes, bodies = zip(*(client.receive() for _ in range(8)))
@@ -569,12 +577,14 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((unit_path(32), unit_path(3)), (unit, path))
         self.assertEqual((settings(42), settings(32)), (0, 100))
         self.assertEqual((control(32), control(1), control(32)), (unit, 1, unit))
-        self.assertEqual(state(32), int(cls == 5))
+        self.assertEqual(state(32), int(cls == 5) + len(bag))
         if cls == 5:
             self.assertEqual((state(64), state(64), state(18), state(9), state(32), state(32)),
                              ((1 << 32) | unit, 0, 81349 if faction == 167 else 81355, 0, 16, 1))
             self.assertEqual(state(32+64+32+64+32+32+8+96+2*67+18+3+4+6+32), 0)
             self.assertEqual(state(6), 0x31)
+        for guid, item_id, slot, count in bag:
+            self.assert_bag_item(state, guid, item_id, slot, count, 0x31)
         self.assertEqual(state(16 * 64 + 2 * 32), 0)
         self.assertEqual(state(32), 0x100004 if cls == 5 else 0)
         self.assertEqual(state(2 * 32 + 3 + 16 + 32 + 14 + 16 + 32), 0)
@@ -1243,6 +1253,35 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(shared(0x937), struct.pack("<IIB", bot, 150, 0))
             self.assertLess(math.dist(bot_movement(False), home), 0.001)
 
+    def assert_bag_item(self, read, guid, item_id, slot, count, reason):
+        self.assertEqual((read(64), read(64), read(18), read(9), read(32), read(32)),
+                         (guid, 0, item_id, 1, slot, count))
+        self.assertEqual(read(32+64+32+64+32+32+8+96+2*67+18+3+4+6+32), 0)
+        self.assertEqual(read(6), reason)
+
+    def loot_offer(self, client):
+        op, body = client.receive()
+        self.assertEqual(op, 0x262)
+        read = BitFields(body).read
+        source = read(32)
+        self.assertEqual((read(6), read(18)), (5, 17482))
+        op, body = client.receive()
+        self.assertEqual(op, 0x7f2)
+        read = BitFields(body).read
+        self.assertEqual((read(32), read(32), read(1), read(32)), (source, 0, 0, 1))
+        item = read(32)
+        self.assertNotEqual(item, source)
+        self.assertEqual((read(32), read(32), read(32), read(4)), (0, 8115, 1, 1))
+        self.assertEqual((read(128), read(32), read(32)), (0, 1, 0))
+        return source, item
+
+    def assert_loot_removed(self, client, source, item, player):
+        op, body = client.receive()
+        self.assertEqual(op, 0x8a5)
+        self.assertEqual(struct.unpack_from("<III", body), (source, player, item))
+        self.assertEqual(client.receive(), (0x8a1, struct.pack("<I", source)))
+        self.assertEqual(client.receive(), (0x355, struct.pack("<IB", source, 0)))
+
     def test_practice_bot_death_and_respawn(self):
         mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
         home = (34, *START_POSITION[1:])
@@ -1313,6 +1352,7 @@ class AuthSmokeTest(unittest.TestCase):
                     death = (0x88c, struct.pack("<IBI", bot, 1, 0))
                     self.assertEqual(a.receive(), death)
                 self.assertEqual(a.receive()[0], 0x804)
+            source, item = self.loot_offer(a)
             rejected(a, aid, 0x6a)  # corpse cannot take another hit
             self.assertEqual(b(0xf2, ready, map_message=True)[0], 0x61)
             self.assert_peer_appears(a, bid, observer)
@@ -1329,11 +1369,74 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertNotEqual(replacement, bot)
             self.assertLess(math.dist(pos, home), 0.001)
             self.assertEqual(bot_create(b, 150), (replacement, pos))
+            # The drop outlives the corpse, belongs to its killer, and pays out once.
+            request = struct.pack("<IIB", source, item, 0)
+            b.send(0x14f, request, map_message=True)
+            self.assertEqual(b(0xbf, b"\x01", map_message=True)[0], 0x92)
+            b.send(0xbf, b"\x00", map_message=True)
+            self.assertEqual(mysql("SELECT COUNT(*) FROM character_inventory", self.database).strip(), "0")
+            op, body = a(0x1ad, map_message=True)
+            self.assertEqual(op, 0x111)
+            guid = struct.unpack_from("<Q", body)[0]
+            self.assertGreaterEqual(guid, 2 << 32)
+            self.assert_bag_item(BitFields(body).read, guid, 8115, 0, 1, 0xf)
+            self.assert_loot_removed(a, source, item, aid)
+            a.send(0x14f, request, map_message=True)
             rejected(a, bot, 0x5b)  # old runtime ID cannot address the new life
             press(a, replacement)
             for op in (0x7ff, 0x7f4, 0x247):
                 self.assertEqual(a.receive()[0], op)
             self.assertEqual(a.receive(), (0x937, struct.pack("<IIB", replacement, 125, 0)))
+
+        self.stop()
+        self.start()
+        with self.world_session() as a:
+            self.assert_arrival(a, attacker, bag=[(guid, 8115, 0, 1)])
+
+    def test_loot_range_stacking_and_bag_capacity(self):
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        mysql(f"UPDATE creature_spawn SET x=34,y={START_POSITION[1]},z={START_POSITION[2]} WHERE id=3;"
+              "UPDATE creature_template SET health=25 WHERE id=50868", self.database)
+        self.stop()
+        self.start()
+        with self.world_session() as a:
+            _, char_id = self.create(a, "Loot Pilot")
+            mysql(f"UPDATE characters SET class=5 WHERE id={char_id}", self.database)
+            record = self.roster(a)[0][0]
+            aid = self.assert_arrival(a, record)
+            for op in (0x111, 0x1a0, 0x19d):
+                self.assertEqual(a.receive()[0], op)
+            a.send(0x635, struct.pack("<I", aid), map_message=True)
+            self.assertEqual(a(0xf2, struct.pack("<H", 5966), map_message=True)[0], 0x61)
+            op, body = a.receive()
+            self.assertEqual(op, 0x262)
+            bot = struct.unpack_from("<I", body)[0]
+            a.send(0x4db, struct.pack("<HIB", 0, bot, 1), map_message=True)
+            for op in (0x7ff, 0x7f4, 0x247, 0x937, 0x7fe, 0x88c, 0x804):
+                self.assertEqual(a.receive()[0], op)
+            source, item = self.loot_offer(a)
+            request = struct.pack("<IIB", source, item, 1)
+            far = (2, float_bits(70, *START_POSITION[1:]), 97)
+            a.send(0x637, movement(far), map_message=True)
+            a.send(0x14f, request, map_message=True)
+            a.send(0x1ad, map_message=True)
+            self.assertEqual(a(0xbf, b"\x01", map_message=True)[0], 0x92)
+            a.send(0xbf, b"\x00", map_message=True)
+            self.assertEqual(mysql("SELECT COUNT(*) FROM character_inventory", self.database).strip(), "0")
+            a.send(0x637, movement((2, float_bits(*START_POSITION), 97), clock=1100), map_message=True)
+            values = ",".join(f"({char_id},{slot},8115,100)" for slot in range(16))
+            mysql("INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) VALUES " + values,
+                  self.database)
+            self.assertEqual(a(0x14f, request, map_message=True), (0x106, bytes([0x1b])))
+            mysql(f"UPDATE character_inventory SET stack_count=99 WHERE character_id={char_id} AND bag_slot=5",
+                  self.database)
+            guid = int(mysql(f"SELECT guid FROM character_inventory WHERE character_id={char_id} AND bag_slot=5",
+                             self.database))
+            self.assertEqual(a(0x14f, request, map_message=True),
+                             (0x17f, struct.pack("<QIB", guid, 100, 0xf)))
+            self.assert_loot_removed(a, source, item, aid)
+            self.assertEqual(mysql("SELECT SUM(stack_count) FROM character_inventory", self.database).strip(),
+                             "1600")
 
     def test_player_death_and_holocrypt(self):
         mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
@@ -1491,6 +1594,30 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(second.stream.read(1), b"")
             self.assertNotEqual(self.assert_arrival(first, record), unit)
             self.assertEqual(first(0xf2, bytes(2), map_message=True), (0x61, b""))
+
+    @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires a separate World worker")
+    def test_worker_restart_preserves_user_listener(self):
+        position = (51.25, -848.5, -575.125)
+        zone = 77
+        with self.world_session() as player, self.world_session() as roster:
+            status, char_id = self.create(player, "Cluster Pilot")
+            self.assertEqual(status, 3)
+            record = self.roster(player)[0][0]
+            unit = self.assert_arrival(player, record)
+            player.send(0x635, struct.pack("<I", unit), map_message=True)
+            self.assertEqual(player(0xf2, struct.pack("<H", zone), map_message=True), (0x61, b""))
+            player.send(0x637, movement((2, float_bits(*position), 97)), map_message=True)
+            self.assertEqual(player(0xbf, b"\x01", map_message=True)[0], 0x92)
+
+            self.worker_process.kill()
+            self.worker_process.communicate(timeout=5)
+            self.processes.remove(self.worker_process)
+            self.assertEqual(player.stream.read(1), b"")
+            self.assertEqual(self.roster(roster, {char_id: (position, START_YAW, zone)})[0][0], record)
+            self.assertEqual(roster(0x7dd, struct.pack("<Q", char_id)), (0x162, b"\x02"))
+            self.start_worker()
+            self.assert_arrival(roster, record, position=position)
+            self.assertEqual(roster(0xf2, bytes(2), map_message=True), (0x61, b""))
 
     def test_movement_and_position_persistence(self):
         with self.world_session() as client:

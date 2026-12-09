@@ -1,0 +1,114 @@
+module wildstar.cluster.remote;
+
+import core.thread : Thread;
+import core.time : seconds;
+import std.exception : enforce;
+import std.socket;
+import std.stdio : stderr;
+import std.uuid : randomUUID;
+import wildstar.cluster.link;
+import wildstar.cluster.wire;
+import wildstar.protocol.frame : encodeFrame, Packet;
+import wildstar.world.character : CharacterLocation;
+import wildstar.world.loot : GroundLoot;
+import wildstar.world.map : MapEvent;
+import wildstar.world.port;
+
+/// One ordered command stream and one callback stream per visit. A blocked client
+/// command cannot prevent a simulation tick from delivering a frame or saving death.
+final class RemoteVisit : WorldVisit
+{
+    private Socket commands, events;
+    private Thread reader;
+    private UserEndpoint host;
+    private uint unitId;
+
+    static WorldVisit open(string name, Arrival arrival, UserEndpoint host)
+    {
+        auto visit = new RemoteVisit;
+        visit.host = host;
+        try { visit.commands = connect("world", name); }
+        catch (SocketException e)
+        {
+            stderr.writefln("World worker unavailable: %s", e.msg);
+            return null;
+        }
+        scope (failure) visit.finish();
+        auto token = randomUUID().toString;
+        auto incoming = listener("events", token);
+        scope (exit) incoming.close();
+        sendMessage(visit.commands, Message.open, pack(VisitHello(protocolVersion, token, arrival)));
+        incoming.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 5.seconds);
+        visit.events = incoming.accept();
+        enforce(peerPid(visit.events) == peerPid(visit.commands), "Unexpected callback process");
+        visit.reader = new Thread(&visit.readEvents);
+        visit.reader.start();
+        visit.unitId = unpack!uint(reply(visit.commands));
+        if (visit.unitId) return visit;
+        visit.finish();
+        return null;
+    }
+
+    override uint id() { return unitId; }
+
+    override MapEvent input(Packet packet)
+    {
+        sendMessage(commands, Message.input, encodeFrame(packet.opcode, packet.body));
+        return unpack!MapEvent(reply(commands));
+    }
+
+    private void readEvents()
+    {
+        try { host.serviceEvents(&dispatchEvents); }
+        catch (Exception e)
+        {
+            stderr.writefln("World visit interrupted: %s", e.msg);
+            commands.shutdown(SocketShutdown.BOTH);
+            events.shutdown(SocketShutdown.BOTH);
+            host.workerLost();
+        }
+    }
+
+    private void dispatchEvents()
+    {
+        while (true)
+        {
+            auto event = nextMessage(events);
+            ubyte[] result;
+            switch (event.opcode)
+            {
+                case Message.frame: host.send(event.body); continue;
+                case Message.arrived: host.arrived(); break;
+                case Message.location: host.saveLocation(unpack!CharacterLocation(event.body)); break;
+                case Message.revive: host.revive(unpack!CharacterLocation(event.body)); break;
+                case Message.death: result = pack(host.saveDeath()); break;
+                case Message.loot: result = pack(host.collect(unpack!GroundLoot(event.body))); break;
+                case Message.end:
+                    sendMessage(events, Message.reply);
+                    return;
+                default: throw new Exception("Invalid World event");
+            }
+            sendMessage(events, Message.reply, result);
+        }
+    }
+
+    private void finish()
+    {
+        commands.shutdown(SocketShutdown.BOTH);
+        if (events !is null) events.shutdown(SocketShutdown.BOTH);
+        if (reader !is null) reader.join();
+        commands.close();
+        if (events !is null) events.close();
+    }
+
+    override void close()
+    {
+        scope (exit) finish();
+        try
+        {
+            sendMessage(commands, Message.leave);
+            reply(commands); // World released the unit; all User effects have been drained.
+        }
+        catch (Exception e) { stderr.writefln("World visit ended: %s", e.msg); }
+    }
+}

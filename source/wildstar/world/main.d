@@ -6,15 +6,22 @@ import std.stdio : stderr;
 import wildstar.mysql : DbConfig, MySql, loadMySql;
 import wildstar.realm : LocalRealm;
 import wildstar.world.creature : CreatureSpawn, loadCreatureSpawns;
-import wildstar.world.server : listenWorld;
+import wildstar.world.server : startMap, listenUser;
+import wildstar.cluster.worker : listenWorker;
+import wildstar.cluster.remote : RemoteVisit;
+import wildstar.world.visit : SimulationVisit;
+import wildstar.world.map : LocalMap;
+import wildstar.world.port : OpenVisit;
 
 int main(string[] args)
 {
     try
     {
         LocalRealm realm;
-        string creationTable;
+        string creationTable, worker, connectWorker;
         auto options = getopt(args,
+            "worker", "Run a simulation worker on a named local socket.", &worker,
+            "connect-worker", "Run User and send gameplay to this local worker.", &connectWorker,
             "creation-table", "Extracted build-16042 CharacterCreation.tbl.", &creationTable,
             "world-port", "Realm TCP port (default 24000, 0 for automatic).", &realm.port,
             "realm-name", "Local PvE realm name.", &realm.name);
@@ -27,18 +34,29 @@ int main(string[] args)
         realm.validateName();
         loadMySql();
         auto database = DbConfig.fromEnvironment();
-        CreatureSpawn[] spawns;
+        enforce(!worker.length || !connectWorker.length, "Choose one worker role");
+        LocalMap map;
+        if (!connectWorker.length)
         {
-            auto db = new MySql(database);
-            scope (exit) db.close();
-            db.query!(`SELECT c.id FROM characters c JOIN character_rosters r
-                ON r.owner=c.owner AND r.realm=c.realm
-                LEFT JOIN character_locations l ON l.character_id=c.id LIMIT 0`)();
-            db.query!"SELECT owner FROM realm_tickets LIMIT 0"();
-            spawns = loadCreatureSpawns(db, realm.id);
+            CreatureSpawn[] spawns;
+            {
+                auto db = new MySql(database);
+                scope (exit) db.close();
+                spawns = loadCreatureSpawns(db, realm.id);
+            }
+            stderr.writefln("Loaded %s creature spawns for realm %s", spawns.length, realm.id);
+            map = startMap(spawns);
         }
-        stderr.writefln("Loaded %s creature spawns for realm %s", spawns.length, realm.id);
-        listenWorld(realm, database, creationTable, spawns);
+        if (worker.length) listenWorker(map, worker);
+        else
+        {
+            OpenVisit openVisit;
+            if (connectWorker.length)
+                openVisit = (arrival, host) => RemoteVisit.open(connectWorker, arrival, host);
+            else
+                openVisit = (arrival, host) => SimulationVisit.open(map, arrival, host);
+            listenUser(realm, database, creationTable, openVisit);
+        }
         return 0;
     }
     catch (Exception e)

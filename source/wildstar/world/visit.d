@@ -1,0 +1,249 @@
+module wildstar.world.visit;
+
+import std.exception : enforce;
+import std.stdio : stderr;
+import wildstar.protocol.bits : BitReader;
+import wildstar.protocol.chat;
+import wildstar.protocol.combat;
+import wildstar.protocol.entry;
+import wildstar.protocol.envelope : openTagged;
+import wildstar.protocol.frame : Packet;
+import wildstar.protocol.loot;
+import wildstar.protocol.movement;
+import wildstar.world.combat;
+import wildstar.world.creature : CreatureSpawn;
+import wildstar.world.loot;
+import wildstar.world.map;
+import wildstar.world.port;
+import wildstar.realm : LocalRealm;
+
+/// The simulation end of one character visit. Client frames leave through User.
+final class SimulationVisit : WorldVisit
+{
+    private LocalMap world;
+    private WorldUnit unit;
+    private VisitHost host;
+    private string realmName;
+    debug (CombatTrace) private bool[ushort] seenOpcodes;
+
+    static WorldVisit open(LocalMap world, Arrival arrival, VisitHost host)
+    {
+        auto unit = world.enter(arrival.character);
+        if (!unit) return null;
+        scope (failure) world.leave(unit);
+        auto visit = new SimulationVisit;
+        visit.world = world;
+        visit.unit = unit;
+        visit.host = host;
+        visit.realmName = arrival.realmName;
+        foreach (frame; arrivalPackets(unit, LocalRealm.id, arrival.bag)) host.send(frame);
+        if (unit.character.option.classId == stalkerClass)
+            foreach (frame; starterActionBar(unit.id)) host.send(frame);
+        return visit;
+    }
+
+    override uint id() { return unit.id; }
+
+    override void close()
+    {
+        if (unit !is null) world.leave(unit);
+        unit = null;
+    }
+
+    private void observe(PeerAction action, WorldUnit other, MovementBatch movement, bool reset)
+    {
+        final switch (action)
+        {
+            case PeerAction.appeared:
+                host.send(playerUnitCreate(other, LocalRealm.id));
+                host.send(unitPathType(other));
+                if (!other.health) host.send(unitDeathState(other.id));
+                break;
+            case PeerAction.moved:
+                foreach (frame; unitMovement(other.id, movement, reset))
+                    host.send(frame);
+                break;
+            case PeerAction.disappeared:
+                host.send(unitDestroyed(other.id));
+                break;
+        }
+    }
+
+    private void observeLife(WorldUnit player)
+    {
+        if (!player.health)
+        {
+            host.send(unitDeathState(player.id));
+            if (player is unit)
+            {
+                host.send(resurrectDialog(player.id, true));
+                host.send(endMovementControl());
+            }
+            host.send(playerPose(player));
+            return;
+        }
+
+        // The client accepts server movement until we grant movement control again.
+        host.send(playerPose(player));
+        observeHealth(player.id, player.health);
+        host.send(unitDeathState(player.id, player.health));
+        if (player is unit)
+        {
+            host.send(resurrectDialog(player.id, false));
+            host.send(movementGrant(player));
+        }
+    }
+
+    override MapEvent input(Packet packet)
+    {
+        // Selection and casts can arrive directly or inside the tagged frame.
+        ubyte tag;
+        bool tagged = packet.opcode == 0x038c;
+        auto inner = tagged ? openTagged(packet.body, tag) : packet;
+        debug (CombatTrace)
+        {
+            if (inner.opcode !in seenOpcodes)
+            {
+                seenOpcodes[inner.opcode] = true;
+                stderr.writefln("World input unit=%s opcode=%04x tag=%s length=%s",
+                    unit.id, inner.opcode, tag, inner.body.length);
+            }
+        }
+        if (inner.opcode == targetSelect)
+        {
+            auto target = readTarget(inner);
+            debug (CombatTrace) stderr.writefln("Select unit=%s target=%s", unit.id, target);
+            world.selectTarget(unit, target);
+        }
+        else if (inner.opcode == castAtUnit || inner.opcode == castButton)
+            handleCast(inner);
+        else if (inner.opcode == 0x015a)
+        {
+            if (requestsHolocrypt(inner, unit.id))
+                unit.revive(&host.revive);
+        }
+        else if (inner.opcode == lootItemRequest || inner.opcode == lootVacuum)
+            collectLoot(inner);
+        else if (!tagged)
+            return MapEvent.none;
+        else if (tag == 3)
+        {
+            auto event = unit.update(readMapRequest(inner), &host.saveLocation);
+            if (event == MapEvent.entered)
+            {
+                host.arrived();
+                world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth,
+                    &observeLife, &observeLoot, &host.saveDeath);
+            }
+            else if (event == MapEvent.logoutStarted)
+                host.send(logoutCountdown());
+            return event;
+        }
+        else if (tag == realmTag && inner.opcode == chatSend)
+        {
+            auto line = readSay(inner.body);
+            if (line.text.length)
+                world.say(unit, line);
+        }
+        return MapEvent.none;
+    }
+
+    private void collectLoot(Packet request)
+    {
+        bool vacuum = request.opcode == lootVacuum;
+        enforce(request.body.length == (vacuum ? 0 : 9), "Malformed loot request");
+        uint source, item;
+        if (!vacuum)
+        {
+            auto r = BitReader(request.body);
+            source = r.get!32();
+            item = r.get!32();
+            r.skip(1); // either pickup path can collect this unbound item
+        }
+        bool full = false;
+        foreach (drop; world.nearbyLoot(unit, source, item, vacuum))
+        {
+            auto result = host.collect(drop);
+            if (result.result == PickupResult.full)
+            {
+                full = true;
+                continue; // another drop may fit an existing stack
+            }
+            if (result.result != PickupResult.alreadySaved) host.send(bagChanged(result));
+            world.removeLoot(drop.sourceId, true);
+        }
+        if (full) host.send(inventoryFull());
+    }
+
+    private void observeLoot(const ref GroundLoot drop, LootEvent event)
+    {
+        if (event == LootEvent.appeared)
+        {
+            host.send(groundLootCreate(drop));
+            host.send(availableLoot(drop));
+        }
+        else
+        {
+            if (event == LootEvent.taken) host.send(lootTaken(drop, unit.id));
+            host.send(lootRemoved(drop.sourceId));
+            host.send(unitDestroyed(drop.sourceId));
+        }
+    }
+
+    private void handleCast(Packet packet)
+    {
+        auto request = readCast(packet);
+        if (request.released) return;
+        auto result = world.castShred(unit, request);
+        debug (CombatTrace) stderr.writefln("Cast unit=%s opcode=%04x slot=%s target=%s result=%s",
+            unit.id, packet.opcode, request.slot, request.target, result);
+        if (result != CastResult.ok)
+            host.send(castFailed(request.clientId, result));
+    }
+
+    private void observeHit(const ref CombatHit hit, bool showCast)
+    {
+        if (showCast)
+        {
+            if (unit.id == hit.caster && hit.request.hasClientId)
+                host.send(castConfirmed(hit));
+            foreach (frame; shredHit(hit)) host.send(frame);
+        }
+        else observeHealth(hit.target, hit.health);
+        if (!hit.health) host.send(unitDeathState(hit.target));
+        if (unit.id == hit.caster) host.send(shredCooldown());
+    }
+
+    private void observeHealth(uint id, uint health)
+    {
+        host.send(id == unit.id ? playerHealthChanged(id, health) : healthChanged(id, health));
+    }
+
+    private void observeCreature(const ref CreatureSpawn creature, PeerAction action)
+    {
+        final switch (action)
+        {
+            case PeerAction.appeared:
+                host.send(creatureUnitCreate(creature));
+                if (creature.life == CreatureSpawn.Life.corpse)
+                    host.send(unitDeathState(creature.unitId));
+                else if (creature.walking) host.send(creatureMovement(creature));
+                break;
+            case PeerAction.moved:
+                host.send(creatureMovement(creature));
+                break;
+            case PeerAction.disappeared:
+                host.send(unitDestroyed(creature.unitId));
+                break;
+        }
+    }
+
+    private void hear(WorldUnit speaker, ChatLine line)
+    {
+        if (speaker is unit)
+            host.send(chatAccepted(line.chatId, speaker.character.choices.name, realmName, speaker.id));
+        else
+            host.send(chatReceived(ChatChannel.say, speaker, line.text));
+    }
+
+}

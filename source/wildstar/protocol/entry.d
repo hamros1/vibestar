@@ -6,7 +6,8 @@ import std.exception : enforce;
 import wildstar.world.character : CharacterLocation;
 import wildstar.world.creature : CreatureSpawn;
 import wildstar.world.combat : stalkerClass;
-import wildstar.protocol.combat : writeStarterItem;
+import wildstar.protocol.loot : writeItem;
+import wildstar.world.loot : GroundLoot, BagItem;
 import wildstar.world.map : WorldUnit, MapRequest, MapAction, MovementCommand;
 import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.movement : readMovement, writeCommand;
@@ -54,6 +55,16 @@ ubyte[] creatureUnitCreate(const ref CreatureSpawn creature)
     writeUnitState(b, creature.location, creature.health, creature.level, creature.faction,
         creature.displayId, cast(uint)creature.sampleTime, null,
         creature.trainingTarget || creature.meleeDamage ? creature.maxHealth : 0);
+    return encodeFrame(0x0262, b.bytes);
+}
+
+ubyte[] groundLootCreate(const ref GroundLoot drop)
+{
+    BitWriter b;
+    b.put!32(drop.sourceId);
+    b.put!6(5); // loot container
+    b.put!18(17482); // build 16042 grey junk loot icon
+    writeUnitState(b, drop.location, 1, 1, 219, 23902, 0, null);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -106,17 +117,18 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
     b.put!15(0); // outfit
 }
 
-private ubyte[] initialPlayerState(const WorldUnit player)
+private ubyte[] initialPlayerState(const WorldUnit player, const(BagItem)[] bag)
 {
     BitWriter b;
     bool stalker = player.character.option.classId == stalkerClass;
-    b.put!32(stalker ? 1 : 0); // inventory count
+    b.put!32(bag.length + stalker); // equipped items and bag contents
     if (stalker)
     {
         // CharacterCreation equipment for build 16042. The stock HUD waits for slot 16.
         uint claws = player.character.option.faction == 167 ? 81349 : 81355;
-        writeStarterItem(b, (1UL << 32) | player.id, claws, 0, 16);
+        writeItem(b, (1UL << 32) | player.id, claws, 0, 16);
     }
+    foreach (item; bag) writeItem(b, item.guid, item.itemId, 1, item.slot, item.count);
     foreach (i; 0 .. 15)
         b.put!64(0); // currencies
     b.put!64(0); // money trade limit
@@ -173,7 +185,7 @@ ubyte[] movementGrant(const WorldUnit player)
 ubyte[] endMovementControl() { return encodeFrame(0x0639, null); }
 
 /// Each inner frame gets its own world envelope under the active session key.
-ubyte[][] arrivalPackets(const WorldUnit player, ushort realm)
+ubyte[][] arrivalPackets(const WorldUnit player, ushort realm, const(BagItem)[] bag = null)
 {
     BitWriter enter;
     enter.put!15(player.location.world);
@@ -201,7 +213,7 @@ ubyte[][] arrivalPackets(const WorldUnit player, ushort realm)
     return [encodeFrame(0x00ad, enter.bytes), playerUnitCreate(player, realm),
         encodeFrame(0x019b, owner.bytes), unitPathType(player),
         encodeFrame(0x00f1, settings.bytes), movementGrant(player),
-        initialPlayerState(player), encodeFrame(0x06bc, path.bytes)];
+        initialPlayerState(player, bag), encodeFrame(0x06bc, path.bytes)];
 }
 
 MapRequest readMapRequest(Packet inner)

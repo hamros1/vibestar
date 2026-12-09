@@ -9,18 +9,15 @@ import wildstar.net.server : acceptLoop, bindLoopback;
 import wildstar.protocol.auth : serverGreeting;
 import wildstar.protocol.envelope : worldEnvelope, wrap;
 import wildstar.realm : LocalRealm;
+import wildstar.world.port : OpenVisit;
 import wildstar.world.map : LocalMap;
 import wildstar.world.creature : CreatureSpawn;
 import wildstar.world.user : RealmUser;
-import wildstar.mysql : DbConfig;
+import wildstar.mysql : DbConfig, MySql;
 
-void listenWorld(LocalRealm realm, DbConfig database, string creationTable, CreatureSpawn[] spawns)
+LocalMap startMap(CreatureSpawn[] spawns)
 {
-    auto world = bindLoopback(realm.port);
-    scope (exit) world.close();
-    realm.port = (cast(InternetAddress)world.localAddress).port;
-    auto map = new LocalMap(spawns, (id) => RealmUser.saveDeath(database, id));
-    auto user = new RealmUser(realm, map, database, creationTable);
+    auto map = new LocalMap(spawns);
     if (spawns.any!(s => s.wanderRadius > 0 || s.trainingTarget || s.meleeDamage))
     {
         auto simulation = new Thread({
@@ -34,6 +31,24 @@ void listenWorld(LocalRealm realm, DbConfig database, string creationTable, Crea
         simulation.isDaemon = true;
         simulation.start();
     }
+    return map;
+}
+
+void listenUser(LocalRealm realm, DbConfig database, string creationTable, OpenVisit openVisit)
+{
+    {
+        auto db = new MySql(database);
+        scope (exit) db.close();
+        db.query!(`SELECT c.id FROM characters c JOIN character_rosters r
+            ON r.owner=c.owner AND r.realm=c.realm
+            LEFT JOIN character_locations l ON l.character_id=c.id LIMIT 0`)();
+        db.query!"SELECT owner FROM realm_tickets LIMIT 0"();
+        db.query!"SELECT guid,item_id,bag_slot,stack_count FROM character_inventory LIMIT 0"();
+    }
+    auto world = bindLoopback(realm.port);
+    scope (exit) world.close();
+    realm.port = (cast(InternetAddress)world.localAddress).port;
+    auto user = new RealmUser(realm, openVisit, database, creationTable);
     auto greeting = wrap(worldEnvelope, serverGreeting(realm.id));
     writefln("World listening on %s for realm %s", world.localAddress, realm.name);
     stdout.flush();

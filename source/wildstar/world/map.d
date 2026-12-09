@@ -5,6 +5,7 @@ import core.time : MonoTime, seconds, msecs;
 import std.algorithm : min;
 import std.math : abs, atan2, cos, sin;
 import wildstar.world.combat;
+import wildstar.world.loot;
 import wildstar.world.character : Character, CharacterLocation;
 import wildstar.world.creature : CreatureSpawn;
 
@@ -77,6 +78,9 @@ final class WorldUnit
     private LocalMap map;
     private Observe observe;
     private ObserveLife observeLife;
+    private bool delegate() saveDeath;
+    private void delegate(const ref GroundLoot, LootEvent) observeLoot;
+    private bool[uint] visibleLoot;
     private ObserveCreature observeCreature;
     private ObserveHit observeHit;
     private ObserveHealth observeHealth;
@@ -185,8 +189,11 @@ final class WorldUnit
                     move(request.movement);
                 break;
             case MapAction.zoneChange:
-                if (hasControl && phase != Phase.loading && request.zone)
+                if (hasControl && phase != Phase.loading && request.zone && currentLocation.zone != request.zone)
+                {
                     currentLocation.zone = request.zone;
+                    foreach (ref drop; map.drops) map.updateLootVisibility(this, drop);
+                }
                 break;
             case MapAction.logoutStart:
                 if (phase == Phase.spawned)
@@ -245,15 +252,75 @@ final class LocalMap
     private enum swingInterval = 2_000;
     private CreatureSpawn[][ushort] creaturesByWorld;
 
-    private bool delegate(ulong) saveDeath;
-
-    this(CreatureSpawn[] spawns, bool delegate(ulong) saveDeath = null)
+    this(CreatureSpawn[] spawns)
     {
-        this.saveDeath = saveDeath;
         foreach (spawn; spawns)
         {
             spawn.unitId = allocateUnitId();
             creaturesByWorld[spawn.location.world] ~= spawn;
+        }
+    }
+
+    private GroundLoot[uint] drops;
+
+    private void dropLoot(WorldUnit killer, const ref CreatureSpawn creature)
+    {
+        import std.uuid : randomUUID;
+        GroundLoot drop;
+        drop.sourceId = allocateUnitId();
+        drop.lootId = allocateUnitId();
+        drop.characterId = killer.character.id;
+        drop.claimKey = randomUUID().data;
+        drop.location = creature.location;
+        drop.item = creature.loot;
+        drop.expiresAt = simulationTime + 60_000;
+        drops[drop.sourceId] = drop;
+        updateLootVisibility(killer, drop);
+    }
+
+    private void updateLootVisibility(WorldUnit unit, const ref GroundLoot drop)
+    {
+        if (unit.character.id != drop.characterId || unit.observeLoot is null) return;
+        bool visible = (drop.sourceId in unit.visibleLoot) !is null;
+        auto radius = visible ? leaveRadius : enterRadius;
+        bool nearby = unit.location.world == drop.location.world && unit.location.zone == drop.location.zone &&
+            distanceSquared(unit.location, drop.location) <= radius * radius;
+        if (nearby == visible) return;
+        if (nearby) unit.visibleLoot[drop.sourceId] = true;
+        else unit.visibleLoot.remove(drop.sourceId);
+        unit.observeLoot(drop, nearby ? LootEvent.appeared : LootEvent.disappeared);
+    }
+
+    // The session owns collection for this character. Snapshot eligible drops
+    // under the map lock, then let User commit to MySQL outside the simulation.
+    GroundLoot[] nearbyLoot(WorldUnit unit, uint source, uint item, bool vacuum)
+    {
+        GroundLoot[] found;
+        synchronized (this)
+        {
+            if (!unit.health || unit.phase != WorldUnit.Phase.spawned) return found;
+            foreach (id; unit.visibleLoot.byKey)
+            {
+                auto d = drops[id];
+                if ((vacuum || (source == id && item == d.lootId)) && d.characterId == unit.character.id &&
+                    unit.location.world == d.location.world && unit.location.zone == d.location.zone &&
+                    distanceSquared(unit.location, d.location) <= 16 * 16)
+                    found ~= d;
+            }
+        }
+        return found;
+    }
+
+    void removeLoot(uint source, bool taken)
+    {
+        synchronized (this)
+        {
+            auto drop = source in drops;
+            if (!drop) return;
+            auto owner = drop.characterId in units;
+            if (owner && (*owner).visibleLoot.remove(source))
+                (*owner).observeLoot(*drop, taken ? LootEvent.taken : LootEvent.disappeared);
+            drops.remove(source);
         }
     }
 
@@ -330,6 +397,8 @@ final class LocalMap
             }
         }
 
+        foreach (ref drop; drops)
+            updateLootVisibility(unit, drop);
         auto creatures = unit.location.world in creaturesByWorld;
         if (creatures is null) return;
         foreach (ref creature; *creatures)
@@ -362,6 +431,10 @@ final class LocalMap
         synchronized (this)
         {
             simulationTime = milliseconds;
+            uint[] expired;
+            foreach (id, ref drop; drops)
+                if (drop.expiresAt <= milliseconds) expired ~= id;
+            foreach (id; expired) removeLoot(id, false);
             foreach (creatures; creaturesByWorld)
                 foreach (ref creature; creatures)
                 {
@@ -471,7 +544,7 @@ final class LocalMap
         {
             creature.nextSwing = simulationTime + swingInterval;
             auto damage = min(creature.meleeDamage, player.health);
-            if (damage == player.health && saveDeath !is null && !saveDeath(player.character.id))
+            if (damage == player.health && player.saveDeath !is null && !player.saveDeath())
                 return changed; // retry the lethal swing after the next interval
             player.currentHealth -= damage;
             player.observeHealth(player.id, player.health);
@@ -571,6 +644,7 @@ final class LocalMap
                 foreach (viewer; units)
                     if (target.unitId in viewer.visibleCreatures)
                         viewer.observeHit(hit, viewer is caster || (caster.id in viewer.viewers) !is null);
+                if (!target.health && target.loot.itemId) dropLoot(caster, target);
                 return CastResult.ok;
             }
             return CastResult.noTarget;
@@ -579,7 +653,8 @@ final class LocalMap
 
     // The owner's entry-complete packet has already been queued.
     void show(WorldUnit unit, Observe observe, Hear hear, ObserveCreature observeCreature,
-        ObserveHit observeHit, ObserveHealth observeHealth, ObserveLife observeLife)
+        ObserveHit observeHit, ObserveHealth observeHealth, ObserveLife observeLife,
+        void delegate(const ref GroundLoot, LootEvent) observeLoot = null, bool delegate() saveDeath = null)
     {
         synchronized (this)
         {
@@ -589,6 +664,8 @@ final class LocalMap
             unit.observeHit = observeHit;
             unit.observeHealth = observeHealth;
             unit.observeLife = observeLife;
+            unit.observeLoot = observeLoot;
+            unit.saveDeath = saveDeath;
             if (!unit.health) observeLife(unit);
             updateVisibility(unit, MovementBatch.init);
         }
@@ -624,6 +701,9 @@ final class LocalMap
             }
             unit.observe = null;
             unit.observeLife = null;
+            unit.observeLoot = null;
+            unit.saveDeath = null;
+            unit.visibleLoot = null;
             unit.hear = null;
             unit.observeCreature = null;
             unit.observeHit = null;
@@ -737,4 +817,35 @@ unittest
     bot.die(10_000);
     map.tick(21_000);
     assert(bot.life == CreatureSpawn.Life.alive && bot.unitId != second && bot.health == 150);
+}
+
+unittest
+{
+    Character character;
+    character.id = 7;
+    auto map = new LocalMap(null);
+    auto player = map.enter(character);
+    LootEvent[] events;
+    void appear(WorldUnit owner)
+    {
+        owner.update(MapRequest(MapAction.ready), (loc) {});
+        map.show(owner, (a, u, m, r) {}, (u, l) {}, (ref const CreatureSpawn c, PeerAction a) {},
+            (hit, showCast) {}, (id, hp) {}, (u) {},
+            (ref const GroundLoot drop, LootEvent e) { events ~= e; });
+    }
+    appear(player);
+    CreatureSpawn creature;
+    creature.location = player.location;
+    creature.loot = LootTemplate(8115, 100, 1);
+    map.dropLoot(player, creature);
+    auto original = map.nearbyLoot(player, 0, 0, true)[0];
+    map.leave(player);
+    player = map.enter(character);
+    appear(player);
+    auto pending = map.nearbyLoot(player, original.sourceId, original.lootId, false);
+    assert(pending.length == 1 && pending[0].claimKey == original.claimKey);
+    map.tick(59_999);
+    assert(events == [LootEvent.appeared, LootEvent.appeared]);
+    map.tick(60_000);
+    assert(events[$-1] == LootEvent.disappeared && !player.visibleLoot.length && !map.drops.length);
 }

@@ -1,6 +1,7 @@
 module wildstar.protocol.combat;
 
 import std.exception : enforce;
+import wildstar.protocol.loot : writeItem;
 import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.frame : encodeFrame, Packet;
 import wildstar.world.combat;
@@ -31,42 +32,12 @@ CastRequest readCast(Packet packet)
     return request;
 }
 
-void writeStarterItem(ref BitWriter item, ulong guid, uint entryId, uint location, uint slot)
-{
-    item.put!64(guid);
-    item.put!64(0); // maker
-    item.put!18(entryId);
-    item.put!9(location);
-    item.put!32(slot);
-    item.put!32(1); // stack
-    item.put!32(0); // charges
-    item.put!64(0); // circuit
-    item.put!32(0); // runes
-    item.put!64(0); // imbuements
-    item.putFloat(0); // durability
-    item.put!32(0); // dye
-    item.put!8(0); // flags
-    foreach (i; 0 .. 3) item.put!32(0); // time limits
-    foreach (i; 0 .. 2) // return prices
-    {
-        item.put!3(0);
-        item.put!32(0);
-        item.put!32(0);
-    }
-    item.put!18(0); // power core
-    item.put!3(0); // chips
-    item.put!4(0); // glyphs
-    item.put!6(0); // trade partners
-    item.put!32(0); // requirements
-    item.put!6(0x31); // initial inventory
-}
-
 /// The ability inventory supplies the spell at bag index zero. The book supplies
 /// its tier, and the active action set puts the ability on the first class button.
 ubyte[][] starterActionBar(uint player)
 {
     BitWriter item;
-    writeStarterItem(item, player, shredBase, 4, 0);
+    writeItem(item, player, shredBase, 4, 0);
 
     BitWriter book;
     book.put!32(1);

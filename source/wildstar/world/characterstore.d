@@ -5,6 +5,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.uni : toLower;
 import wildstar.world.character;
+import wildstar.world.loot;
 import wildstar.mysql : MySql, DbError;
 
 final class CharacterStore
@@ -83,6 +84,59 @@ final class CharacterStore
                 y=VALUES(y),z=VALUES(z),yaw=VALUES(yaw)`)(location.world, location.zone,
             location.position[0], location.position[1], location.position[2], location.yaw, id, realm, owner);
         enforce(matched > 0, "Character location has no matching owner and realm");
+    }
+
+    BagItem[] inventory(ulong characterId)
+    {
+        BagItem[] items;
+        auto rows = db.query!(`SELECT guid,item_id,bag_slot,stack_count FROM character_inventory
+            WHERE character_id=? ORDER BY bag_slot`)(characterId);
+        foreach (row; rows)
+            items ~= BagItem(row[0].to!ulong, row[1].to!uint, row[2].to!uint, row[3].to!uint);
+        return items;
+    }
+
+    Pickup collectLoot(const ref GroundLoot drop)
+    {
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        // One slot allocator per character, including when two connections contend.
+        enforce(db.query!"SELECT id FROM characters WHERE id=? FOR UPDATE"(drop.characterId).length == 1,
+            "Missing inventory owner");
+        if (db.query!"SELECT item_guid FROM character_loot_claim WHERE claim_key=?"(drop.claimKey[]).length)
+        {
+            db.execute!"COMMIT"();
+            return Pickup(PickupResult.alreadySaved);
+        }
+        bool[bagSlots] occupied;
+        Pickup pickup;
+        foreach (item; inventory(drop.characterId))
+        {
+            occupied[item.slot] = true;
+            if (item.itemId == drop.item.itemId && item.count < drop.item.stackLimit)
+            {
+                ++item.count;
+                db.execute!"UPDATE character_inventory SET stack_count=? WHERE guid=?"(item.count, item.guid);
+                pickup = Pickup(PickupResult.stacked, item);
+                break;
+            }
+        }
+        if (pickup.result != PickupResult.stacked)
+        {
+            foreach (slot, used; occupied)
+                if (!used)
+                {
+                    db.execute!(`INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count)
+                        VALUES (?,?,?,1)`)(drop.characterId, slot, drop.item.itemId);
+                    pickup = Pickup(PickupResult.added, BagItem(db.lastId, drop.item.itemId, cast(uint)slot, 1));
+                    break;
+                }
+        }
+        if (pickup.result != PickupResult.full)
+            db.execute!"INSERT INTO character_loot_claim (claim_key,item_guid) VALUES (?,?)"(
+                drop.claimKey[], pickup.item.guid);
+        db.execute!"COMMIT"();
+        return pickup;
     }
 
     void markDead(ulong id)

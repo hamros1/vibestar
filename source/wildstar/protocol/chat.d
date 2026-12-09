@@ -106,20 +106,25 @@ ubyte[] whisperFailed(const Whisper request)
 
 ubyte[] chatReceived(ChatChannel channel, const WorldUnit speaker, string text)
 {
+    return chatReceived(channel, speaker.character.id, speaker.character.choices.name, speaker.id, text);
+}
+
+ubyte[] chatReceived(ChatChannel channel, ulong characterId, string name, uint unitId, string text)
+{
     BitWriter b;
     b.put!14(channel);
     b.put!64(0); // built-in channel
     b.put!3(0);  // GM, self, auto-response
     b.put!14(LocalRealm.id);
-    b.put!64(speaker.character.id);
-    b.wideString(speaker.character.choices.name);
+    b.put!64(characterId);
+    b.wideString(name);
     b.wideString(""); // sender is on this realm
     b.put!3(0); // presence
     b.wideString(text);
     b.put!5(0); // links
     b.put!1(0); // cross-faction flag
     b.put!16(0);
-    b.put!32(speaker.id);
+    b.put!32(unitId);
     b.put!8(0);
     return encodeFrame(0x01c8, b.bytes);
 }
