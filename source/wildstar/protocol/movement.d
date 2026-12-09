@@ -2,7 +2,7 @@ module wildstar.protocol.movement;
 
 import std.exception : enforce;
 import std.math : isFinite;
-import wildstar.world.map : MovementBatch, MovementCommand, MovementKind;
+import wildstar.world.map : MovementBatch, MovementCommand, MovementKind, WorldUnit;
 import wildstar.world.creature : CreatureSpawn;
 import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.frame : encodeFrame;
@@ -43,6 +43,32 @@ ubyte[] creatureMovement(const ref CreatureSpawn creature)
         b.vector(creature.location.position);
     }
     b.put!1(0); // snap to the start of this command
+    return encodeFrame(0x0638, b.bytes);
+}
+
+/// Snap a stopped player to the authoritative pose on death or revival.
+ubyte[] playerPose(const WorldUnit player)
+{
+    BitWriter b;
+    b.put!32(player.id);
+    b.put!32(player.senderTime);
+    b.put!1(1); // restart the movement clock
+    b.put!1(1); // server movement
+    b.put!5(6);
+    b.put!5(MovementKind.time);
+    b.put!32(player.senderTime);
+    b.put!5(MovementKind.clearVelocity);
+    b.put!1(0);
+    b.put!5(MovementKind.clearMove);
+    b.put!1(0);
+    b.put!5(MovementKind.state);
+    b.put!32(0);
+    b.put!5(MovementKind.position);
+    b.vector(player.location.position);
+    b.put!1(0);
+    b.put!5(MovementKind.rotation);
+    b.vector([player.location.yaw, 0f, 0f]);
+    b.put!1(0);
     return encodeFrame(0x0638, b.bytes);
 }
 

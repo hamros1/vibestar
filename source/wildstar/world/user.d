@@ -12,11 +12,11 @@ import wildstar.world.combat : CastResult, CombatHit, stalkerClass;
 import wildstar.protocol.combat;
 import wildstar.world.map : LocalMap, MapEvent, WorldUnit, MovementBatch, PeerAction, ChatLine;
 import wildstar.world.outbox : WorldOutbox;
-import wildstar.protocol.movement : creatureMovement, unitMovement;
+import wildstar.protocol.movement : creatureMovement, unitMovement, playerPose;
 import wildstar.protocol.characters : characterList, creationResult, selectionUnavailable, slotEntitlement;
 import wildstar.protocol.chat : ChatChannel, Whisper, chatAccepted, chatReceived, chatSend,
     chatWhisper, readSay, readWhisper, realmTag, whisperFailed;
-import wildstar.protocol.entry : arrivalPackets, creatureUnitCreate, entryComplete, playerUnitCreate, unitPathType, unitDestroyed, logoutCountdown, readMapRequest, returnToRoster;
+import wildstar.protocol.entry : movementGrant, endMovementControl, arrivalPackets, creatureUnitCreate, entryComplete, playerUnitCreate, unitPathType, unitDestroyed, logoutCountdown, readMapRequest, returnToRoster;
 import wildstar.protocol.envelope : buildKey, openClientEnvelope, openTagged, worldKey;
 import wildstar.protocol.frame : Packet;
 import wildstar.protocol.world : PregameAction, PregameRequest, readPregame, readWorldHello, realmList;
@@ -48,6 +48,23 @@ final class RealmUser
         stderr.writefln("Loaded %s character creation templates from %s", catalog.offered.length,
             creationTable.length ? creationTable : "the development preset");
         this.database = database;
+    }
+
+    // Lethal swings run on the simulation thread, outside the session's DB connection.
+    static bool saveDeath(DbConfig database, ulong id)
+    {
+        try
+        {
+            auto db = new MySql(database);
+            scope (exit) db.close();
+            new CharacterStore(db).markDead(id);
+            return true;
+        }
+        catch (Exception e)
+        {
+            stderr.writefln("Could not save death for character %s: %s", id, e.msg);
+            return false;
+        }
     }
 
     // Serialize the character snapshot and reservation against the previous
@@ -159,6 +176,7 @@ private struct UserSession
             case PeerAction.appeared:
                 outbox.send(playerUnitCreate(other, user.realm.id));
                 outbox.send(unitPathType(other));
+                if (!other.health) outbox.send(unitDeathState(other.id));
                 break;
             case PeerAction.moved:
                 foreach (frame; unitMovement(other.id, movement, reset))
@@ -167,6 +185,31 @@ private struct UserSession
             case PeerAction.disappeared:
                 outbox.send(unitDestroyed(other.id));
                 break;
+        }
+    }
+
+    private void observeLife(WorldUnit player)
+    {
+        if (!player.health)
+        {
+            outbox.send(unitDeathState(player.id));
+            if (player is unit)
+            {
+                outbox.send(resurrectDialog(player.id, true));
+                outbox.send(endMovementControl());
+            }
+            outbox.send(playerPose(player));
+            return;
+        }
+
+        // The client accepts server movement until we grant movement control again.
+        outbox.send(playerPose(player));
+        observeHealth(player.id, player.health);
+        outbox.send(unitDeathState(player.id, player.health));
+        if (player is unit)
+        {
+            outbox.send(resurrectDialog(player.id, false));
+            outbox.send(movementGrant(player));
         }
     }
 
@@ -193,6 +236,11 @@ private struct UserSession
         }
         else if (inner.opcode == castAtUnit || inner.opcode == castButton)
             handleCast(inner);
+        else if (inner.opcode == 0x015a)
+        {
+            if (requestsHolocrypt(inner, unit.id))
+                unit.revive((where) => characters.revive(account, user.realm.id, unit.character.id, where));
+        }
         else if (!tagged)
             return;
         else if (tag == 3)
@@ -227,7 +275,7 @@ private struct UserSession
             foreach (frame; shredHit(hit)) outbox.send(frame);
         }
         else observeHealth(hit.target, hit.health);
-        if (!hit.health) outbox.send(creatureDeathState(hit.target));
+        if (!hit.health) outbox.send(unitDeathState(hit.target));
         if (unit.id == hit.caster) outbox.send(shredCooldown());
     }
 
@@ -243,7 +291,7 @@ private struct UserSession
             case PeerAction.appeared:
                 outbox.send(creatureUnitCreate(creature));
                 if (creature.life == CreatureSpawn.Life.corpse)
-                    outbox.send(creatureDeathState(creature.unitId));
+                    outbox.send(unitDeathState(creature.unitId));
                 else if (creature.walking) outbox.send(creatureMovement(creature));
                 break;
             case PeerAction.moved:
@@ -320,7 +368,7 @@ private struct UserSession
         {
             case MapEvent.entered:
                 user.arrive(unit, outbox);
-                user.world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth);
+                user.world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth, &observeLife);
                 break;
             case MapEvent.logoutStarted:
                 outbox.send(logoutCountdown());

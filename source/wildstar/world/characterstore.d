@@ -85,11 +85,28 @@ final class CharacterStore
         enforce(matched > 0, "Character location has no matching owner and realm");
     }
 
+    void markDead(ulong id)
+    {
+        db.execute!("INSERT INTO character_deaths (character_id) VALUES (?) "
+            ~ "ON DUPLICATE KEY UPDATE character_id=VALUES(character_id)")(id);
+    }
+
+    void revive(string owner, ushort realm, ulong id, CharacterLocation location)
+    {
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        saveLocation(owner, realm, id, location);
+        enforce(db.execute!"DELETE FROM character_deaths WHERE character_id=?"(id) == 1,
+            "Missing saved death at revival");
+        db.execute!"COMMIT"();
+    }
+
     Character[] list(string owner, ushort realm)
     {
         auto rows = db.query!(`SELECT id,name,creation_id,race,sex,class,faction,path,bones,
-                l.world,l.zone,l.x,l.y,l.z,l.yaw
+                l.world,l.zone,l.x,l.y,l.z,l.yaw,d.character_id IS NOT NULL
             FROM characters c LEFT JOIN character_locations l ON l.character_id=c.id
+            LEFT JOIN character_deaths d ON d.character_id=c.id
             WHERE c.owner=? AND c.realm=? ORDER BY c.id`)(owner, realm);
         Character[] roster;
         foreach (row; rows)
@@ -116,6 +133,7 @@ final class CharacterStore
                     component = row[11 + i].to!float;
                 c.location.yaw = row[14].to!float;
             }
+            c.dead = row[15] == "1";
             roster ~= c;
         }
         return roster;

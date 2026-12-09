@@ -557,14 +557,14 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
-    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460):
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
         opcodes, bodies = zip(*(client.receive() for _ in range(8)))
         self.assertEqual(opcodes, (0xad, 0x262, 0x19b, 0x8b8, 0xf1, 0x636, 0x25e, 0x6bc))
         enter, entity, owner, unit_path, settings, control, state, paths = [BitFields(b).read for b in bodies]
         self.assertEqual((enter(15), enter(96), enter(64)), (world, float_bits(*position), 0))
-        unit = self.assert_unit_create(entity, record, position, yaw)
+        unit = self.assert_unit_create(entity, record, position, yaw, health=health)
         self.assertEqual((owner(32), owner(32)), (unit, 0))
         self.assertEqual((unit_path(32), unit_path(3)), (unit, path))
         self.assertEqual((settings(42), settings(32)), (0, 100))
@@ -1334,6 +1334,124 @@ class AuthSmokeTest(unittest.TestCase):
             for op in (0x7ff, 0x7f4, 0x247):
                 self.assertEqual(a.receive()[0], op)
             self.assertEqual(a.receive(), (0x937, struct.pack("<IIB", replacement, 125, 0)))
+
+    def test_player_death_and_holocrypt(self):
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        mysql("UPDATE creature_melee SET damage=1100 WHERE template_id=50868", self.database)
+        self.stop()
+        self.start()
+        self.create_account("observer@example.test", "observer password")
+        arena = (141.397, -881.608, -417.391)
+        crypt = (121.1861, -880.52594, -448.56503)
+        crypt_yaw = -1.6206311
+        zone = struct.pack("<H", 5966)
+
+        def packet(client, opcode):
+            actual, body = client.receive()
+            self.assertEqual(actual, opcode)
+            return body
+
+        def dialog(client, unit, dead):
+            bits = BitFields(packet(client, 0x1b3)).read
+            self.assertEqual((bits(32), bits(64), bits(1), bits(8), bits(65)),
+                             (unit, 0, dead, 2 if dead else 0, 0))
+
+        def death_state(client, unit, health):
+            bits = BitFields(packet(client, 0x88c)).read
+            self.assertEqual((bits(32), bits(1), bits(5), bits(32)), (unit, health == 0, 0, health))
+
+        def pose(client, unit, pos, yaw):
+            bits = BitFields(packet(client, 0x638)).read
+            self.assertEqual((bits(32), bits(32), bits(1), bits(1), bits(5)), (unit, 0, 1, 1, 6))
+            for kind, width, value in ((0, 32, 0), (10, 1, 0), (13, 1, 0), (24, 32, 0),
+                                       (2, 97, float_bits(*pos)), (14, 97, float_bits(yaw, 0, 0))):
+                self.assertEqual((bits(5), bits(width)), (kind, value))
+
+        def owner_death(client, unit):
+            death_state(client, unit, 0)
+            dialog(client, unit, True)
+            self.assertEqual(packet(client, 0x639), b"")
+            pose(client, unit, arena, START_YAW)
+
+        def resurrect(client, target, option=2):
+            client.send(0x15a, struct.pack("<IBI", target, option, 0), map_message=True)
+
+        def enter(client, record, dead=False):
+            unit = self.assert_arrival(client, record, position=arena, health=0 if dead else 1000)
+            if record[4] == 5:
+                for opcode in (0x111, 0x1a0, 0x19d):
+                    packet(client, opcode)
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+            self.assertEqual(client(0xf2, zone, map_message=True), (0x61, b""))
+            return unit
+
+        with self.world_session("observer@example.test", "observer password") as b:
+            with self.world_session() as a:
+                _, char_id = self.create(a, "Death Pilot")
+                _, obs_id = self.create(b, "Crypt Scout")
+                mysql(f"UPDATE characters SET class=5 WHERE id={char_id}", self.database)
+                alpha, bravo = self.roster(a)[0][0], self.roster(b)[0][0]
+                for cid in (char_id, obs_id):
+                    mysql(f"INSERT INTO character_locations VALUES ({cid},3460,5966,"
+                          f"{arena[0]},{arena[1]},{arena[2]},{START_YAW})", self.database)
+                aid = enter(a, alpha)
+                bot = struct.unpack_from("<I", packet(a, 0x262))[0]
+                bid = enter(b, bravo)
+                self.assert_peer_appears(a, bid, bravo, arena)
+                self.assert_peer_appears(b, aid, alpha, arena)
+                packet(b, 0x262)
+                resurrect(a, aid)  # alive
+                a.send(0x4db, struct.pack("<HIB", 0, bot, 1), map_message=True)
+                for opcode in (0x7ff, 0x7f4, 0x247, 0x937, 0x7fe):
+                    self.assertEqual(packet(a, opcode), packet(b, opcode))
+                packet(a, 0x804)
+                self.assertEqual(packet(a, 0x92f), struct.pack("<II", aid, 0) + bytes(3))
+                self.assertEqual(packet(b, 0x937), struct.pack("<IIB", aid, 0, 1))
+                owner_death(a, aid)
+                death_state(b, aid, 0)
+                pose(b, aid, arena, START_YAW)
+                for c in (a, b):
+                    self.assertEqual(packet(c, 0x937), struct.pack("<IIB", bot, 150, 0))
+                    packet(c, 0x638)  # bot resets at home
+                resurrect(a, bid)
+                resurrect(a, aid, 1)
+                a.send(0x637, movement((2, float_bits(*crypt), 97)), map_message=True)
+                a.send(0x4db, struct.pack("<HIB", 0, bot, 1), map_message=True)
+                failure = BitFields(packet(a, 0x7fc)).read
+                self.assertEqual((failure(32), failure(18), failure(9)), (0, 38765, 0x39))
+                self.assertEqual(mysql("SELECT character_id FROM character_deaths", self.database).strip(),
+                                 str(char_id))
+            self.assertEqual(packet(b, 0x355), struct.pack("<IB", aid, 0))
+
+            with self.world_session() as a:
+                aid = enter(a, alpha, dead=True)
+                owner_death(a, aid)
+                self.assert_peer_appears(a, bid, bravo, arena)
+                self.assert_peer_appears(b, aid, alpha, arena, health=0)
+                death_state(b, aid, 0)
+                packet(a, 0x262)
+                resurrect(a, aid)
+                pose(a, aid, crypt, crypt_yaw)
+                pose(b, aid, crypt, crypt_yaw)
+                self.assertEqual(packet(a, 0x92f), struct.pack("<II", aid, 1000) + bytes(3))
+                self.assertEqual(packet(b, 0x937), struct.pack("<IIB", aid, 1000, 0))
+                for c in (a, b):
+                    death_state(c, aid, 1000)
+                dialog(a, aid, False)
+                grant = BitFields(packet(a, 0x636)).read
+                ticket = grant(32)
+                self.assertNotEqual(ticket, aid)
+                self.assertEqual((grant(1), grant(32)), (1, aid))
+                self.assertEqual(mysql("SELECT COUNT(*) FROM character_deaths", self.database).strip(), "0")
+                resurrect(a, aid)  # duplicate
+                a.send(0x635, struct.pack("<I", aid), map_message=True)  # old grant
+                a.send(0x637, movement((2, float_bits(*arena), 97)), map_message=True)
+                a.send(0x635, struct.pack("<I", ticket), map_message=True)
+                a.send(0x637, movement((24, 0, 32)), map_message=True)
+                self.assert_peer_moves(b, aid, 1000, True, [(0, 1200, 32), (24, 0, 32)])
+            packet(b, 0x355)
+        with self.world_session() as a:
+            self.assert_arrival(a, alpha, position=crypt, yaw=crypt_yaw)
 
     def test_world_entry(self):
         with self.world_session() as client:

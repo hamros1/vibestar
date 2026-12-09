@@ -161,6 +161,17 @@ ubyte[] unitPathType(const WorldUnit player)
     return encodeFrame(0x08b8, b.bytes);
 }
 
+ubyte[] movementGrant(const WorldUnit player)
+{
+    BitWriter control;
+    control.put!32(player.controlTicket);
+    control.put!1(1); // rebuild movement
+    control.put!32(player.id);
+    return encodeFrame(0x0636, control.bytes);
+}
+
+ubyte[] endMovementControl() { return encodeFrame(0x0639, null); }
+
 /// Each inner frame gets its own world envelope under the active session key.
 ubyte[][] arrivalPackets(const WorldUnit player, ushort realm)
 {
@@ -180,11 +191,6 @@ ubyte[][] arrivalPackets(const WorldUnit player, ushort realm)
     settings.put!8(0); // flags
     settings.put!32(100); // movement interval in milliseconds
 
-    BitWriter control;
-    control.put!32(player.id); // one movement grant per arrival, ticket equals unit ID
-    control.put!1(1); // rebuild movement
-    control.put!32(player.id);
-
     BitWriter path;
     path.put!3(player.character.choices.path);
     foreach (i; 0 .. 4)
@@ -194,7 +200,7 @@ ubyte[][] arrivalPackets(const WorldUnit player, ushort realm)
 
     return [encodeFrame(0x00ad, enter.bytes), playerUnitCreate(player, realm),
         encodeFrame(0x019b, owner.bytes), unitPathType(player),
-        encodeFrame(0x00f1, settings.bytes), encodeFrame(0x0636, control.bytes),
+        encodeFrame(0x00f1, settings.bytes), movementGrant(player),
         initialPlayerState(player), encodeFrame(0x06bc, path.bytes)];
 }
 

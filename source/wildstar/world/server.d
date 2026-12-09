@@ -19,7 +19,7 @@ void listenWorld(LocalRealm realm, DbConfig database, string creationTable, Crea
     auto world = bindLoopback(realm.port);
     scope (exit) world.close();
     realm.port = (cast(InternetAddress)world.localAddress).port;
-    auto map = new LocalMap(spawns);
+    auto map = new LocalMap(spawns, (id) => RealmUser.saveDeath(database, id));
     auto user = new RealmUser(realm, map, database, creationTable);
     if (spawns.any!(s => s.wanderRadius > 0 || s.trainingTarget || s.meleeDamage))
     {

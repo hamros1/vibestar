@@ -49,6 +49,7 @@ struct MapRequest
 enum MapEvent { none, entered, logoutStarted, left }
 
 enum PeerAction { appeared, moved, disappeared }
+private alias ObserveLife = void delegate(WorldUnit);
 private alias ObserveHit = void delegate(const ref CombatHit, bool showCast);
 private alias ObserveHealth = void delegate(uint, uint);
 private alias Observe = void delegate(PeerAction, WorldUnit, MovementBatch, bool);
@@ -69,10 +70,13 @@ final class WorldUnit
     private enum Phase { loading, spawned, loggingOut }
     private Phase phase;
     private bool hasControl;
+    private uint grantTicket;
+    uint controlTicket() const @safe { return grantTicket; }
     private bool onPlatform;
 
     private LocalMap map;
     private Observe observe;
+    private ObserveLife observeLife;
     private ObserveCreature observeCreature;
     private ObserveHit observeHit;
     private ObserveHealth observeHealth;
@@ -93,24 +97,14 @@ final class WorldUnit
         this.map = map;
         this.id = id;
         this.character = character;
+        grantTicket = id;
         currentLocation = character.location;
+        if (character.dead) currentHealth = 0;
     }
 
     private alias ReportLocation = void delegate(CharacterLocation);
 
-    private void changeZone(ushort zone, ReportLocation report)
-    {
-        if (zone && zone != currentLocation.zone)
-        {
-            auto next = currentLocation;
-            next.zone = zone;
-            report(next);
-            synchronized (map)
-                currentLocation = next;
-        }
-    }
-
-    private void move(MovementBatch batch, ReportLocation report)
+    private void move(MovementBatch batch)
     {
         if (!batch.commands.length || (hasMoved && cast(int)(batch.time - lastTime) < 0))
             return;
@@ -149,44 +143,50 @@ final class WorldUnit
                     break;
             }
         }
-        if (next != currentLocation)
-            report(next);
-
-        // A joining viewer gets either the earlier create followed by this batch,
-        // or a create that already includes this position, facing and motion.
-        synchronized (map)
-        {
-            currentLocation = next;
-            lastTime = batch.time;
-            hasMoved = true;
-            motion = nextMotion;
-            map.updateVisibility(this, batch);
-        }
+        currentLocation = next;
+        lastTime = batch.time;
+        hasMoved = true;
+        motion = nextMotion;
+        map.updateVisibility(this, batch);
     }
 
     MapEvent update(MapRequest request, ReportLocation report)
+    {
+        CharacterLocation before, after;
+        MapEvent event;
+        synchronized (map)
+        {
+            before = currentLocation;
+            event = apply(request);
+            after = currentLocation;
+        }
+        // Only the owning session writes positions, in input order.
+        if (before != after) report(after);
+        return event;
+    }
+
+    private MapEvent apply(MapRequest request)
     {
         final switch (request.action)
         {
             case MapAction.ready:
                 if (phase == Phase.loading)
                 {
-                    changeZone(request.zone, report);
+                    if (health && request.zone) currentLocation.zone = request.zone;
                     phase = Phase.spawned;
                     return MapEvent.entered;
                 }
                 break;
             case MapAction.controlReceipt:
-                enforce(request.controlTicket == id, "Movement receipt does not match this arrival");
-                hasControl = true;
+                if (health && request.controlTicket == grantTicket) hasControl = true;
                 break;
             case MapAction.movement:
                 if (hasControl && phase != Phase.loading)
-                    move(request.movement, report);
+                    move(request.movement);
                 break;
             case MapAction.zoneChange:
-                if (hasControl && phase != Phase.loading)
-                    changeZone(request.zone, report);
+                if (hasControl && phase != Phase.loading && request.zone)
+                    currentLocation.zone = request.zone;
                 break;
             case MapAction.logoutStart:
                 if (phase == Phase.spawned)
@@ -208,6 +208,30 @@ final class WorldUnit
         }
         return MapEvent.none;
     }
+
+    void revive(ReportLocation saveRevival)
+    {
+        // While dead the map accepts no movement or hits. Only this session can revive.
+        CharacterLocation destination;
+        synchronized (map)
+        {
+            if (health || phase != Phase.spawned) return;
+            enum localHolocrypt = CharacterLocation(3460, [121.1861f, -880.52594f, -448.56503f],
+                -1.6206311f, 5966);
+            destination = location.world == localHolocrypt.world ? localHolocrypt : location;
+        }
+        saveRevival(destination);
+        synchronized (map)
+        {
+            currentLocation = destination;
+            currentHealth = maxHealth;
+            ++grantTicket;
+            hasMoved = false;
+            lastTime = 0;
+            observeLife(this);
+            map.updateVisibility(this, MovementBatch.init, true);
+        }
+    }
 }
 
 final class LocalMap
@@ -221,8 +245,11 @@ final class LocalMap
     private enum swingInterval = 2_000;
     private CreatureSpawn[][ushort] creaturesByWorld;
 
-    this(CreatureSpawn[] spawns)
+    private bool delegate(ulong) saveDeath;
+
+    this(CreatureSpawn[] spawns, bool delegate(ulong) saveDeath = null)
     {
+        this.saveDeath = saveDeath;
         foreach (spawn; spawns)
         {
             spawn.unitId = allocateUnitId();
@@ -265,7 +292,7 @@ final class LocalMap
 
     // Called under the map lock after entry or a committed movement batch.
     // The create already includes the movement that brought the pair into range.
-    private void updateVisibility(WorldUnit unit, MovementBatch batch)
+    private void updateVisibility(WorldUnit unit, MovementBatch batch, bool revived = false)
     {
         foreach (other; units)
         {
@@ -290,6 +317,11 @@ final class LocalMap
                 other.viewers.remove(unit.id);
                 other.observe(PeerAction.disappeared, unit, MovementBatch.init, false);
                 unit.observe(PeerAction.disappeared, other, MovementBatch.init, false);
+            }
+            else if (revived)
+            {
+                other.observeLife(unit);
+                *first = true; // next client movement starts a new clock
             }
             else if (batch.commands.length)
             {
@@ -414,7 +446,7 @@ final class LocalMap
         if (target.world != creature.home.world || target.zone != creature.home.zone ||
             distanceSquared(target, creature.home) > leashRadius * leashRadius ||
             abs(target.position[1] - creature.home.position[1]) >= meleeReach ||
-            player.health <= 1)
+            !player.health)
             return returnHome(creature);
 
         auto dx = target.position[0] - creature.location.position[0];
@@ -438,11 +470,27 @@ final class LocalMap
         if (simulationTime >= creature.nextSwing)
         {
             creature.nextSwing = simulationTime + swingInterval;
-            player.currentHealth -= min(creature.meleeDamage, player.health - 1);
+            auto damage = min(creature.meleeDamage, player.health);
+            if (damage == player.health && saveDeath !is null && !saveDeath(player.character.id))
+                return changed; // retry the lethal swing after the next interval
+            player.currentHealth -= damage;
             player.observeHealth(player.id, player.health);
             foreach (viewer; units)
                 if (player.id in viewer.viewers)
                     viewer.observeHealth(player.id, player.health);
+            if (!player.health)
+            {
+                player.hasControl = false;
+                player.onPlatform = false;
+                player.motion[] = MovementCommand.init;
+                player.selectedCreature = 0;
+                releaseOpponents(player);
+                player.observeLife(player);
+                foreach (viewer; units)
+                    if (player.id in viewer.viewers)
+                        viewer.observeLife(player);
+                return returnHome(creature);
+            }
         }
         return changed;
     }
@@ -476,6 +524,7 @@ final class LocalMap
         {
             if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned ||
                 caster.character.option.classId != stalkerClass) return CastResult.unknown;
+            if (!caster.health) return CastResult.casterDead;
             if (request.slot) return CastResult.invalidSlot;
             // Shred can name its caster in the cast packet. The client sends
             // the selected unit separately before the button press.
@@ -530,7 +579,7 @@ final class LocalMap
 
     // The owner's entry-complete packet has already been queued.
     void show(WorldUnit unit, Observe observe, Hear hear, ObserveCreature observeCreature,
-        ObserveHit observeHit, ObserveHealth observeHealth)
+        ObserveHit observeHit, ObserveHealth observeHealth, ObserveLife observeLife)
     {
         synchronized (this)
         {
@@ -539,8 +588,22 @@ final class LocalMap
             unit.observeCreature = observeCreature;
             unit.observeHit = observeHit;
             unit.observeHealth = observeHealth;
+            unit.observeLife = observeLife;
+            if (!unit.health) observeLife(unit);
             updateVisibility(unit, MovementBatch.init);
         }
+    }
+
+    private void releaseOpponents(WorldUnit unit)
+    {
+        auto creatures = unit.location.world in creaturesByWorld;
+        if (creatures)
+            foreach (ref creature; *creatures)
+                if (creature.opponentCharacter == unit.character.id)
+                {
+                    creature.opponentCharacter = 0;
+                    creature.returningHome = true;
+                }
     }
 
     void leave(WorldUnit unit)
@@ -550,15 +613,7 @@ final class LocalMap
             auto current = unit.character.id in units;
             if (!current || *current !is unit)
                 return;
-            // Clear ownership before the same character can enter a new session.
-            auto creatures = unit.location.world in creaturesByWorld;
-            if (creatures)
-                foreach (ref creature; *creatures)
-                    if (creature.opponentCharacter == unit.character.id)
-                    {
-                        creature.opponentCharacter = 0;
-                        creature.returningHome = true;
-                    }
+            releaseOpponents(unit);
             foreach (other; units)
             {
                 if (other.id in unit.viewers)
@@ -568,6 +623,7 @@ final class LocalMap
                 }
             }
             unit.observe = null;
+            unit.observeLife = null;
             unit.hear = null;
             unit.observeCreature = null;
             unit.observeHit = null;
@@ -612,7 +668,7 @@ unittest
         }
     }
     map.show(unit, (action, other, movement, reset) {}, (speaker, line) {}, &observe,
-        (hit, showCast) {}, (id, health) {});
+        (hit, showCast) {}, (id, health) {}, (player) {});
     assert(events.length == 0);
     map.tick((1_000 + leg.walkEnd) / 2);
     map.tick(leg.walkEnd);
@@ -639,7 +695,7 @@ unittest
     auto unit = map.enter(character);
     unit.update(MapRequest(MapAction.ready), (loc) {});
     map.show(unit, (action, other, movement, reset) {}, (speaker, line) {},
-        (ref const CreatureSpawn c, PeerAction action) {}, (hit, showCast) {}, (id, hp) {});
+        (ref const CreatureSpawn c, PeerAction action) {}, (hit, showCast) {}, (id, hp) {}, (player) {});
     CastRequest castRequest;
     castRequest.target = map.creaturesByWorld[3460][0].unitId;
     assert(map.castShred(unit, castRequest) == CastResult.ok);

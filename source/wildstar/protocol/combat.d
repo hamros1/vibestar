@@ -117,14 +117,38 @@ ubyte[] healthChanged(uint unit, uint health)
     return encodeFrame(0x937, b.bytes);
 }
 
-ubyte[] creatureDeathState(uint unit)
+ubyte[] unitDeathState(uint unit, uint health = 0)
 {
     BitWriter b;
     b.put!32(unit);
-    b.put!1(1); // dead
+    b.put!1(health == 0);
     b.put!5(0);
-    b.put!32(0); // no revival health
+    b.put!32(health); // health to restore on revival
     return encodeFrame(0x88c, b.bytes);
+}
+
+ubyte[] resurrectDialog(uint unit, bool dead)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!32(0); // cost
+    b.put!32(0); // death penalty in milliseconds
+    b.put!1(dead);
+    b.put!8(dead ? holocrypt : 0);
+    b.put!1(0); // no spellcaster offer
+    b.put!32(0); // wake-here cooldown
+    b.put!32(0); // no forced release
+    return encodeFrame(0x01b3, b.bytes);
+}
+
+bool requestsHolocrypt(Packet packet, uint unit)
+{
+    enforce(packet.body.length == 9, "Malformed resurrection request");
+    auto r = BitReader(packet.body);
+    auto target = r.get!32();
+    auto option = r.get!7();
+    auto argument = r.get!32();
+    return target == unit && option == holocrypt && argument == 0;
 }
 
 ubyte[] playerHealthChanged(uint unit, uint health)

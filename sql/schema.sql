@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS character_locations (
     FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS character_deaths (
+    character_id BIGINT UNSIGNED PRIMARY KEY,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS creature_template (
     id INT UNSIGNED PRIMARY KEY,
     creature_id INT UNSIGNED NOT NULL CHECK (creature_id BETWEEN 1 AND 262143),

@@ -41,6 +41,7 @@ struct Character
     NewCharacter choices;
     CreationOption option;
     CharacterLocation location = noviceStart;
+    bool dead;
 }
 
 enum CreateStatus : ubyte { invalid = 1, created = 3, nameTaken = 6, full = 9, invalidName = 10 }
