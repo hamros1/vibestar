@@ -48,7 +48,7 @@ final class SimulationVisit : WorldVisit
         visit.portalEnabled = arrival.portalEnabled;
         foreach (frame; arrivalPackets(unit, LocalRealm.id, arrival.bag)) host.send(frame);
         if (kitFor(unit.character.option.classId) !is null)
-            foreach (frame; starterActionBar(unit.id, unit.character.option.classId, visit.actionSet)) host.send(frame);
+            foreach (frame; starterActionBar(unit.id, unit.character.option.classId, unit.level, visit.actionSet)) host.send(frame);
         return visit;
     }
 
@@ -77,6 +77,10 @@ final class SimulationVisit : WorldVisit
         final switch (action)
         {
             case PeerAction.controlApplied: case PeerAction.controlRemoved: assert(false);
+            case PeerAction.stealthApplied: case PeerAction.stealthRemoved:
+                foreach (frame; stealthState(other.id, other.location, other.stealthCastId,
+                    other.stealthEffectId, action == PeerAction.stealthApplied)) host.send(frame);
+                break;
             case PeerAction.relocated:
                 if (other is unit) host.send(endMovementControl());
                 host.send(playerPose(other));
@@ -85,6 +89,9 @@ final class SimulationVisit : WorldVisit
             case PeerAction.appeared:
                 host.send(playerUnitCreate(other, LocalRealm.id));
                 host.send(unitPathType(other));
+                if (other.stealthCastId)
+                    foreach (frame; stealthState(other.id, other.location, other.stealthCastId,
+                        other.stealthEffectId, true)) host.send(frame);
                 host.visiblePlayer(other.character.id, other.id);
                 if (!other.health) host.send(unitDeathState(other.id));
                 break;
@@ -212,7 +219,17 @@ final class SimulationVisit : WorldVisit
                 host.arrived();
                 world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth,
                     &observeLife, &observeLoot, &host.saveDeath,
-                    (id, level) => host.send(levelChanged(id, level)),
+                    (id, previous, level) {
+                        host.send(levelChanged(id, level));
+                        if (id == unit.id)
+                            if (auto kit = kitFor(unit.character.option.classId))
+                                foreach (ref ability; kit.abilities)
+                                    if (previous < ability.requiredLevel && level >= ability.requiredLevel)
+                                    {
+                                        host.send(abilityBook(kit.classId, level));
+                                        break;
+                                    }
+                    },
                     (id, stat, power) => host.send(resourceChanged(id, stat, power)));
             }
             else if (event == MapEvent.logoutStarted)
@@ -222,6 +239,13 @@ final class SimulationVisit : WorldVisit
         else if (tag == realmTag && inner.opcode == chatSend)
         {
             auto line = readSay(inner.body);
+            if (line.text == "!stealth")
+            {
+                if (!world.enterStealth(unit))
+                    host.send(chatReceived(ChatChannel.system, 0, "", 0, "Stealth requires a living Stalker out of combat."));
+                host.send(chatAccepted(line.chatId, unit.character.choices.name, realmName, unit.id));
+                return MapEvent.none;
+            }
             if (portalEnabled && line.text == "!portal")
             {
                 host.send(chatAccepted(line.chatId, unit.character.choices.name, realmName, unit.id));
@@ -290,7 +314,7 @@ final class SimulationVisit : WorldVisit
             unit.id, packet.opcode, request.slot, request.target, result);
         if (result != CastResult.ok)
         {
-            auto ability = abilityFor(unit.character.option.classId, base);
+            auto ability = abilityFor(unit.character.option.classId, base, unit.level);
             host.send(castFailed(request.clientId, result, ability is null ? 0 : ability.spell));
         }
     }
@@ -299,7 +323,7 @@ final class SimulationVisit : WorldVisit
     {
         if (showCast)
         {
-            if (hit.begin && unit.id == hit.caster && hit.request.hasClientId)
+            if (hit.begin && (unit.id == hit.caster || unit.id == hit.controller) && hit.request.hasClientId)
                 host.send(castConfirmed(hit));
             foreach (frame; abilityHit(hit)) host.send(frame);
             if (unit.id == hit.caster && hit.spell == 34718)
@@ -310,7 +334,9 @@ final class SimulationVisit : WorldVisit
             if (!showCast) observeHealth(impact.target, impact.health);
             if (!impact.health) host.send(unitDeathState(impact.target));
         }
-        if (hit.finish && hit.cooldown && unit.id == hit.caster) host.send(abilityCooldown(hit.spell, hit.cooldown));
+        if (hit.resetCooldown && unit.id == hit.caster) host.send(abilityCooldown(hit.resetCooldown, 0));
+        if (hit.finish && hit.cooldown && (unit.id == hit.caster || unit.id == hit.controller))
+            host.send(abilityCooldown(hit.controller ? 42814 : hit.spell, hit.cooldown));
     }
 
     private void observeHealth(uint id, uint health)
@@ -326,6 +352,7 @@ final class SimulationVisit : WorldVisit
             case PeerAction.controlRemoved:
                 host.send(creatureControl(creature.unitId, creature.control, action == PeerAction.controlApplied));
                 break;
+            case PeerAction.stealthApplied: case PeerAction.stealthRemoved:
             case PeerAction.relocated: assert(false);
             case PeerAction.appeared:
                 host.send(creatureUnitCreate(creature));

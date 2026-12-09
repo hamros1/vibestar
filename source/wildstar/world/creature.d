@@ -17,7 +17,8 @@ struct CreatureSpawn
     enum absentDurationMs = 6_000;
     Life life;
     ulong lifeDeadline;
-    uint spawnId, unitId;
+    uint spawnId, unitId, ownerUnitId;
+    ulong exposedUntil;
     uint creatureId, displayId, faction, level, health;
     uint maxHealth, killXp;
     bool trainingTarget;
@@ -44,6 +45,7 @@ struct CreatureSpawn
         walkEnd = 0;
         opponentCharacter = nextSwing = 0;
         control = ControlEffect.init;
+        exposedUntil = 0;
         returningHome = false;
     }
 

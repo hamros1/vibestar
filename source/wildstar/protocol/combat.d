@@ -5,6 +5,7 @@ import wildstar.protocol.loot : writeItem;
 import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.frame : encodeFrame, Packet;
 import wildstar.world.combat;
+import wildstar.world.character : CharacterLocation;
 
 @safe:
 
@@ -62,7 +63,7 @@ uint readActionSet(Packet packet, uint classId, uint level, out ActionSet set)
     {
         auto base = r.get!32();
         if (!base) continue;
-        if (abilityFor(classId, base) is null) result = 3;
+        if (abilityFor(classId, base, level) is null) result = 3;
         else if (i >= set.slots.length || level < slotLevels[i]) result = 0x18;
         else
         {
@@ -74,7 +75,7 @@ uint readActionSet(Packet packet, uint classId, uint level, out ActionSet set)
     foreach (i; 0 .. r.get!5()) // tier changes
     {
         uint base = r.get!18(), tier = r.get!8();
-        if ((abilityFor(classId, base) is null) || tier != 1) result = 0x29;
+        if ((abilityFor(classId, base, level) is null) || tier != 1) result = 0x29;
     }
     auto amps = r.get!7();
     r.skip(amps * 16);
@@ -113,20 +114,26 @@ ubyte[][] abilityItems(uint player, uint classId, ActionSet before, ActionSet af
     return frames;
 }
 
-ubyte[][] starterActionBar(uint player, uint classId, ActionSet set)
+ubyte[] abilityBook(uint classId, uint level)
 {
-    ActionSet empty;
-    empty.slots[] = 0;
     BitWriter book;
     auto kit = kitFor(classId);
-    book.put!32(kit.abilities.length);
+    uint count;
+    foreach (ref ability; kit.abilities) if (ability.requiredLevel <= level) ++count;
+    book.put!32(count);
     foreach (ref ability; kit.abilities)
     {
+        if (ability.requiredLevel > level) continue;
         book.put!18(ability.base);
         book.put!4(1);
         book.put!3(0);
     }
-    return abilityItems(player, classId, empty, set) ~ [encodeFrame(0x1a0, book.bytes), actionBar(set)];
+    return encodeFrame(0x1a0, book.bytes);
+}
+
+ubyte[][] starterActionBar(uint player, uint classId, uint level, ActionSet set)
+{
+    return abilityItems(player, classId, ActionSet.init, set) ~ [abilityBook(classId, level), actionBar(set)];
 }
 
 ubyte[] castFailed(uint clientId, CastResult result, uint spell)
@@ -304,7 +311,7 @@ private ubyte[] spellStart(const ref CombatHit hit)
     return encodeFrame(0x7ff, start.bytes);
 }
 
-private ubyte[] spellGo(const ref CombatHit hit)
+private ubyte[] spellGo(const ref CombatHit hit, uint stealthEffect = 0)
 {
     BitWriter go;
     go.put!32(hit.id);
@@ -318,13 +325,13 @@ private ubyte[] spellGo(const ref CombatHit hit)
         go.put!8(i == 0 ? 1 : 0);
         go.put!16(1);
         go.put!4(2);
-        go.put!8(impact.control.id != 0);
-        if (impact.control.id)
+        go.put!8(impact.control.id != 0 || stealthEffect != 0);
+        if (impact.control.id || stealthEffect)
         {
-            go.put!19(impact.control.tableId);
-            go.put!32(impact.control.id);
+            go.put!19(stealthEffect ? 83834 : impact.control.tableId);
+            go.put!32(stealthEffect ? stealthEffect : impact.control.id);
             go.put!32(0); // delay
-            go.put!32(impact.control.expiresAt - hit.time);
+            go.put!32(stealthEffect ? uint.max : impact.control.expiresAt - hit.time);
             go.put!2(0);
             go.put!1(0);
         }
@@ -337,6 +344,30 @@ private ubyte[] spellGo(const ref CombatHit hit)
     return encodeFrame(0x7f4, go.bytes);
 }
 
+ubyte[][] stealthState(uint player, CharacterLocation location, uint castId, uint effect, bool enabled)
+{
+    BitWriter b;
+    if (!enabled)
+    {
+        b.put!32(castId);
+        b.put!32(player);
+        BitWriter finish;
+        finish.put!32(castId);
+        return [encodeFrame(0x813, b.bytes), encodeFrame(0x7fe, finish.bytes)];
+    }
+    CombatHit hit;
+    hit.id = castId;
+    hit.spell = 38784;
+    hit.caster = hit.primary = player;
+    hit.origin = hit.destination = location;
+    hit.impacts = [Impact(player, 0, 0, location)];
+    b.put!32(1);
+    b.put!32(castId);
+    b.put!32(player);
+    b.put!32(0);
+    return [spellStart(hit), spellGo(hit, effect), encodeFrame(0x80f, b.bytes)];
+}
+
 ubyte[][] abilityHit(const ref CombatHit hit)
 {
     ubyte[][] frames;
@@ -344,7 +375,7 @@ ubyte[][] abilityHit(const ref CombatHit hit)
     if (hit.resolve) frames ~= spellGo(hit);
     foreach (impact; hit.impacts)
     {
-        if (hit.spell == 34355) continue; // Gate only applies control
+        if (hit.spell == 34355 || hit.spell == 38803) continue; // Gate only applies control
         BitWriter damage;
         damage.put!6(3); // direct damage
         damage.put!32(impact.damage);

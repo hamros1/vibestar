@@ -51,7 +51,7 @@ struct MapRequest
 
 enum MapEvent { none, entered, logoutStarted, left, portal }
 
-enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved }
+enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved, stealthApplied, stealthRemoved }
 private alias ObserveLife = void delegate(WorldUnit);
 private alias ObserveHit = void delegate(const ref CombatHit, bool showCast);
 private alias ObserveHealth = void delegate(uint, uint);
@@ -73,6 +73,8 @@ private struct ActiveCast
     ulong started, due;
     uint remaining, spent;
     ReportKill report;
+    uint[] victims;
+    bool attached;
 }
 
 /// One visit to the map. Only the owning session's worker dispatches requests to this unit.
@@ -104,10 +106,20 @@ final class WorldUnit
     private ObserveCreature observeCreature;
     private ObserveHit observeHit;
     private ObserveHealth observeHealth;
-    private void delegate(uint, uint) observeLevel;
+    private void delegate(uint, uint, uint) observeLevel;
     private MonoTime nextCast;
     private uint power;
     private ActiveCast casting;
+    private ActiveCast[] ongoing;
+    private MonoTime[] bladeRecharges;
+    private ulong[uint] markedUntil;
+    private uint stealthCast, stealthEffect;
+    uint stealthCastId() const @safe { return stealthCast; }
+    uint stealthEffectId() const @safe { return stealthEffect; }
+    private CreatureSpawn artillery;
+    private uint artilleryTarget;
+    private ulong nextBotShot;
+    private ReportKill botCredit;
     private MonoTime[uint] cooldowns;
     private uint rampageUses, actuatorStacks;
     private MonoTime rampageUntil;
@@ -444,6 +456,16 @@ final class LocalMap
             }
         }
 
+        foreach (owner; units)
+            if (owner.artillery.unitId && owner.location.world == unit.location.world)
+                updateCreatureVisibility(unit, owner.artillery, false);
+        if (unit.artillery.unitId && (batch.commands.length || revived))
+        {
+            unit.artillery.location = unit.location;
+            unit.artillery.location.position[0] += 1;
+            unit.artillery.sampleTime = simulationTime;
+            refreshCreatureVisibility(unit.artillery, true);
+        }
         foreach (ref drop; drops)
             updateLootVisibility(unit, drop);
         auto creatures = unit.location.world in creaturesByWorld;
@@ -490,6 +512,22 @@ final class LocalMap
                 }
             foreach (unit; units)
             {
+                if (unit.health && unit.phase == WorldUnit.Phase.spawned)
+                {
+                    tickArtillery(unit, awards);
+                    for (size_t i = unit.ongoing.length; i-- > 0;)
+                    {
+                        ref effect = unit.ongoing[i];
+                        while (effect.ability && effect.due <= milliseconds)
+                            resolvePulse(unit, effect, awards);
+                        if (!effect.ability)
+                        {
+                            unit.ongoing[i] = unit.ongoing[$-1];
+                            unit.ongoing.length--;
+                        }
+                    }
+                }
+                else if (!unit.health) clearCombatEffects(unit);
                 if (!unit.casting.ability) continue;
                 if (!unit.health || unit.phase != WorldUnit.Phase.spawned) cancelCast(unit);
                 else
@@ -505,7 +543,7 @@ final class LocalMap
                         }
                     }
                     while (unit.casting.ability && unit.casting.due <= milliseconds)
-                        resolvePulse(unit, awards);
+                        resolvePulse(unit, unit.casting, awards);
                 }
             }
             uint[] expired;
@@ -636,6 +674,7 @@ final class LocalMap
             if (!player.health)
             {
                 if (player.casting.ability) cancelCast(player);
+                clearCombatEffects(player);
                 player.hasControl = false;
                 player.onPlatform = false;
                 player.motion[] = MovementCommand.init;
@@ -701,7 +740,7 @@ final class LocalMap
             cos(origin.yaw) * (target.position[2] - origin.position[2]);
     }
 
-    private CastResult checkTarget(WorldUnit caster, const ref CreatureSpawn target, const ref Ability ability)
+    private CastResult checkTarget(WorldUnit caster, const ref CreatureSpawn target, const ref Ability ability, CharacterLocation origin)
     {
         if (target.unitId !in caster.visibleCreatures) return CastResult.noTarget;
         if (target.life != CreatureSpawn.Life.alive) return CastResult.targetDead;
@@ -711,11 +750,12 @@ final class LocalMap
             distanceSquared(caster.location, target.home) > leashRadius * leashRadius))
             return CastResult.tooFar;
         auto range = ability.aim.range;
-        if (distanceSquared(caster.location, target.location) > range * range) return CastResult.tooFar;
-        auto forward = forwardTo(caster.location, target.location);
-        auto dx = target.location.position[0] - caster.location.position[0];
-        auto dz = target.location.position[2] - caster.location.position[2];
-        auto side = abs(cos(caster.location.yaw)*dx - sin(caster.location.yaw)*dz);
+        if (distanceSquared(origin, target.location) > range * range) return CastResult.tooFar;
+        if (ability.aim.arc == 360) return CastResult.ok;
+        auto forward = forwardTo(origin, target.location);
+        auto dx = target.location.position[0] - origin.position[0];
+        auto dz = target.location.position[2] - origin.position[2];
+        auto side = abs(cos(origin.yaw)*dx - sin(origin.yaw)*dz);
         auto width = ability.mechanic == Mechanic.gammaBeams ? 2.1 : ability.aim.beamWidth;
         if (forward < 0 || (side > width && (ability.aim.arc == 0 ||
             (ability.aim.arc < 180 && forward < sqrt(dx*dx + dz*dz) * cos(ability.aim.arc * PI / 360)))))
@@ -769,21 +809,21 @@ final class LocalMap
         }
     }
 
-    private CreatureSpawn*[] targetsFor(WorldUnit caster, const ref Ability ability, uint preferred, out CastResult miss)
+    private CreatureSpawn*[] targetsFor(WorldUnit caster, const ref Ability ability, uint preferred, out CastResult miss, CharacterLocation origin)
     {
         CreatureSpawn*[] targets;
         miss = CastResult.noTarget;
         foreach (ref npc; creaturesByWorld.get(caster.location.world, null))
         {
             if (ability.mechanic == Mechanic.selectedMelee && npc.unitId != preferred) continue;
-            auto result = checkTarget(caster, npc, ability);
+            auto result = checkTarget(caster, npc, ability, origin);
             if (result == CastResult.ok) targets ~= &npc;
             else if (npc.unitId == preferred) miss = result;
         }
         import std.algorithm : sort;
         targets.sort!((a,b) => a.unitId != b.unitId && (a.unitId == preferred ||
-            (b.unitId != preferred && distanceSquared(caster.location, a.location) <
-                distanceSquared(caster.location, b.location))));
+            (b.unitId != preferred && distanceSquared(origin, a.location) <
+                distanceSquared(origin, b.location))));
         if (ability.mechanic != Mechanic.gammaBeams)
             targets = targets[0 .. min(targets.length, ability.aim.limit)];
         return targets;
@@ -793,7 +833,8 @@ final class LocalMap
     {
         foreach (viewer; units)
         {
-            bool seesCaster = viewer is caster || caster.id in viewer.viewers;
+            bool seesCaster = hit.caster == caster.id ? viewer is caster || caster.id in viewer.viewers :
+                (hit.caster in viewer.visibleCreatures) !is null;
             auto seen = hit;
             seen.impacts = null;
             foreach (impact; hit.impacts)
@@ -830,24 +871,43 @@ final class LocalMap
         {
             if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned) return CastResult.unknown;
             if (!caster.health) return CastResult.casterDead;
-            auto ability = abilityFor(caster.character.option.classId, base);
+            auto ability = abilityFor(caster.character.option.classId, base, caster.level);
             if (!ability) return CastResult.invalidSlot;
             auto now = MonoTime.currTime;
             if (!request.target || request.target == caster.id) request.target = caster.selectedCreature;
             CastResult miss;
-            auto targets = targetsFor(caster, *ability, request.target, miss);
-            if (!targets.length && ability.mechanic != Mechanic.blink) return miss;
+            bool leap = ability.mechanic == Mechanic.leap;
+            if (ability.mechanic == Mechanic.summon && caster.artillery.unitId) ability = &artilleryBarrage;
+            if (ability.mechanic == Mechanic.analyze)
+            {
+                if (!caster.stealthCast) return CastResult.requiresStealth;
+                foreach (id; caster.markedUntil.keys)
+                    if (caster.markedUntil[id] <= simulationTime) caster.markedUntil.remove(id);
+            }
+            auto origin = leap ? blinkDestination(caster.location) : caster.location;
+            auto targets = targetsFor(caster, *ability, request.target, miss, origin);
+            if (!targets.length && !leap && ability.mechanic != Mechanic.blink && ability.mechanic != Mechanic.summon &&
+                ability.mechanic != Mechanic.fissure) return miss;
             bool combo = ability.mechanic == Mechanic.rampage && caster.rampageUses && now < caster.rampageUntil;
             if (caster.casting.ability || now < caster.nextCast ||
                 (!combo && now < caster.cooldowns.get(base, MonoTime.init)))
                 return CastResult.cooldown;
+            if (ability.mechanic == Mechanic.blade)
+            {
+                while (caster.bladeRecharges.length && caster.bladeRecharges[0] <= now)
+                    caster.bladeRecharges = caster.bladeRecharges[1 .. $];
+                if (caster.bladeRecharges.length == 2) return CastResult.cooldown;
+                auto start = caster.bladeRecharges.length ? caster.bladeRecharges[$-1] : now;
+                caster.bladeRecharges ~= start + 12.seconds;
+            }
             uint cost = ability.powerChange < 0 ? -ability.powerChange : 0;
             if (caster.power < cost) return caster.character.option.classId == stalkerClass ?
                 CastResult.lowSuitPower : CastResult.lowClassPower;
             if (ability.mechanic == Mechanic.psiFinisher) cost = caster.power;
 
-            if (ability.mechanic == Mechanic.blink && saveBlink !is null)
+            if ((leap || ability.mechanic == Mechanic.blink) && saveBlink !is null)
                 saveBlink(blinkDestination(caster.location));
+            if (ability.mechanic != Mechanic.analyze) setStealth(caster, false);
             uint cooldown = ability.time.cooldownMs;
             if (cooldown) caster.cooldowns[base] = now + cooldown.msecs;
             if (ability.mechanic == Mechanic.rampage)
@@ -870,6 +930,12 @@ final class LocalMap
             hit.destination = targets.length ? targets[0].location : hit.origin;
             hit.telegraph = ability.aim.telegraph;
             hit.school = ability.school;
+            if (ability.mechanic == Mechanic.barrage)
+            {
+                hit.origin = caster.artillery.location;
+                hit.controller = caster.id;
+                hit.caster = caster.artillery.unitId;
+            }
             hit.begin = true;
             auto delay = ability.mechanic == Mechanic.chargedShot ? 8200 : ability.time.delayMs;
             if (ability.mechanic == Mechanic.chargedShot) hit.chargeStage = 1;
@@ -879,7 +945,15 @@ final class LocalMap
                 broadcast(caster, hit);
                 caster.casting.hit.begin = false;
             }
-            else resolvePulse(caster, awards);
+            else resolvePulse(caster, caster.casting, awards);
+            if (leap) relocate(caster, origin);
+            if (ability.mechanic == Mechanic.blade || leap || ability.mechanic == Mechanic.fissure ||
+                ability.mechanic == Mechanic.barrage)
+            {
+                if (leap) caster.casting.hit.origin = origin;
+                caster.ongoing ~= caster.casting;
+                caster.casting = ActiveCast.init;
+            }
             return CastResult.ok;
         }
     }
@@ -902,7 +976,7 @@ final class LocalMap
         {
             if (!caster.casting.ability || caster.casting.hit.id != id) return;
             if (!cancelled && caster.casting.ability.mechanic == Mechanic.chargedShot && caster.health)
-                resolvePulse(caster, awards);
+                resolvePulse(caster, caster.casting, awards);
             else cancelCast(caster);
         }
     }
@@ -961,6 +1035,12 @@ final class LocalMap
                 if (!beams) return 0;
                 damage *= beams;
                 break;
+            case Mechanic.ignite:
+                if (active.remaining == 1) damage = 12.18;
+                break;
+            case Mechanic.summon: case Mechanic.analyze: return 0;
+            case Mechanic.leap: case Mechanic.blade: case Mechanic.fissure:
+            case Mechanic.botShot: case Mechanic.barrage: break;
             case Mechanic.selectedMelee: return shredDamage;
             case Mechanic.actuatorStacks:
             case Mechanic.spendPerPulse:
@@ -971,17 +1051,67 @@ final class LocalMap
         return cast(uint)ceil(caster.level * damage);
     }
 
-    private void resolvePulse(WorldUnit caster, ref Award[] awards)
+    private void resolvePulse(WorldUnit caster, ref ActiveCast state, ref Award[] awards)
     {
-        auto active = caster.casting;
+        auto active = state;
         auto ability = active.ability;
         auto kit = kitFor(caster.character.option.classId);
         auto hit = active.hit;
-        hit.origin = caster.location;
+        if (ability.mechanic != Mechanic.fissure && ability.mechanic != Mechanic.leap &&
+            ability.mechanic != Mechanic.botShot && ability.mechanic != Mechanic.barrage)
+            hit.origin = caster.location;
         hit.resolve = true;
         hit.time = simulationTime;
         CastResult miss;
-        auto targets = targetsFor(caster, *ability, hit.request.target, miss);
+        CreatureSpawn*[] targets;
+        if (active.attached)
+        {
+            if (!active.victims.length)
+            {
+                hit.finish = true;
+                broadcast(caster, hit);
+                state = ActiveCast.init;
+                return;
+            }
+            import std.algorithm : canFind;
+            foreach (ref npc; creaturesByWorld.get(caster.location.world, null))
+                if (npc.life == CreatureSpawn.Life.alive && !npc.returningHome &&
+                    npc.location.zone == caster.location.zone && active.victims.canFind(npc.unitId))
+                    targets ~= &npc;
+        }
+        else targets = targetsFor(caster, *ability, hit.request.target, miss, hit.origin);
+        if (ability.mechanic == Mechanic.botShot && (targets.length == 0 || targets[0].unitId != hit.request.target))
+            targets = null;
+        if (ability.mechanic == Mechanic.ignite && !active.attached)
+        {
+            ActiveCast burn = active;
+            burn.hit.begin = false;
+            burn.attached = true;
+            foreach (target; targets) burn.victims ~= target.unitId;
+            burn.remaining = 8;
+            burn.due += 1000;
+            if (burn.victims.length)
+            {
+                import std.algorithm : canFind;
+                foreach (ref effect; caster.ongoing)
+                    if (effect.attached && effect.ability is ability)
+                    {
+                        uint[] retained;
+                        foreach (id; effect.victims)
+                            if (!burn.victims.canFind(id)) retained ~= id;
+                        effect.victims = retained;
+                    }
+                caster.ongoing ~= burn;
+            }
+            else { hit.finish = true; broadcast(caster, hit); }
+            state = ActiveCast.init;
+            return;
+        }
+        if (ability.mechanic == Mechanic.summon)
+        {
+            summonArtillery(caster, active.report);
+            targets = null;
+        }
         if (ability.mechanic == Mechanic.chargedShot)
         {
             auto held = simulationTime - active.started;
@@ -1003,12 +1133,23 @@ final class LocalMap
         foreach (target; targets)
         {
             uint raw = damageFor(caster, *target, active, beamTargets);
-            if (!raw && ability.mechanic != Mechanic.blink) continue;
+            if (!raw && ability.mechanic != Mechanic.blink && ability.mechanic != Mechanic.analyze) continue;
+            if (ability.mechanic == Mechanic.analyze) caster.markedUntil[target.unitId] = simulationTime + 8000;
+            if (ability.mechanic == Mechanic.fissure) target.exposedUntil = simulationTime + 8000;
+            if (simulationTime < caster.markedUntil.get(target.unitId, 0))
+                raw = cast(uint)ceil(raw * 1.2);
+            if (simulationTime < target.exposedUntil) raw = cast(uint)ceil(raw * 1.1);
             auto dealt = min(target.meleeDamage ? target.health : target.health - 1, raw);
             target.health -= dealt;
             hit.impacts ~= Impact(target.unitId, dealt, target.health, target.location);
             if (!target.health)
             {
+                if (caster.markedUntil.get(target.unitId, 0) > simulationTime)
+                {
+                    caster.markedUntil.remove(target.unitId);
+                    caster.cooldowns.remove(23183);
+                    hit.resetCooldown = 38803;
+                }
                 auto kill = defeated(*target);
                 if (active.report !is null) awards ~= Award(active.report, kill);
             }
@@ -1041,6 +1182,8 @@ final class LocalMap
         }
         if (hit.impacts.length)
         {
+            if (caster.artillery.unitId && ability.mechanic != Mechanic.botShot && ability.mechanic != Mechanic.barrage)
+                caster.artilleryTarget = hit.impacts[0].target;
             hit.primary = hit.impacts[0].target;
             hit.destination = hit.impacts[0].destination;
             caster.power -= cost;
@@ -1061,24 +1204,108 @@ final class LocalMap
         if (caster.power != before) publishPower(caster);
         foreach (target; targets)
             if (!target.health && target.loot.itemId) dropLoot(caster, *target);
-        if (ability.mechanic == Mechanic.blink)
-        {
-            caster.currentLocation = blinkDestination(hit.origin);
-            ++caster.grantTicket;
-            caster.hasControl = caster.hasMoved = false;
-            caster.lastTime = 0;
-            caster.motion = typeof(caster.motion).init;
-            caster.observe(PeerAction.relocated, caster, MovementBatch.init, true);
-            foreach (viewer; units)
-                if (caster.id in viewer.viewers) viewer.observe(PeerAction.relocated, caster, MovementBatch.init, true);
-            updateVisibility(caster, MovementBatch.init);
-        }
-        if (last) caster.casting = ActiveCast.init;
+        if (ability.mechanic == Mechanic.blink) relocate(caster, blinkDestination(hit.origin));
+        if (last) state = ActiveCast.init;
         else
         {
-            caster.casting.hit.begin = false;
-            --caster.casting.remaining;
-            caster.casting.due += ability.time.intervalMs;
+            state.hit.begin = false;
+            --state.remaining;
+            state.due += active.attached ? 1000 : ability.time.intervalMs;
+        }
+    }
+
+    private void relocate(WorldUnit caster, CharacterLocation destination)
+    {
+        caster.currentLocation = destination;
+        ++caster.grantTicket;
+        caster.hasControl = caster.hasMoved = false;
+        caster.lastTime = 0;
+        caster.motion = typeof(caster.motion).init;
+        caster.observe(PeerAction.relocated, caster, MovementBatch.init, true);
+        foreach (viewer; units)
+            if (caster.id in viewer.viewers) viewer.observe(PeerAction.relocated, caster, MovementBatch.init, true);
+        updateVisibility(caster, MovementBatch.init);
+    }
+
+    private void summonArtillery(WorldUnit owner, ReportKill report)
+    {
+        auto pet = &owner.artillery;
+        pet.unitId = allocateUnitId();
+        pet.ownerUnitId = owner.id;
+        pet.creatureId = 42683;
+        pet.displayId = 27748;
+        pet.health = pet.maxHealth = 100;
+        pet.level = owner.level;
+        pet.faction = owner.character.option.faction;
+        pet.location = owner.location;
+        pet.location.position[0] += 1;
+        owner.botCredit = report;
+        owner.nextBotShot = simulationTime + 2000;
+        refreshCreatureVisibility(*pet, false);
+    }
+
+    private void tickArtillery(WorldUnit owner, ref Award[] awards)
+    {
+        if (!owner.artillery.unitId || simulationTime < owner.nextBotShot) return;
+        owner.nextBotShot = simulationTime + 2000;
+        auto target = owner.selectedCreature ? owner.selectedCreature : owner.artilleryTarget;
+        if (!target || target !in owner.visibleCreatures) return;
+        CastResult miss;
+        auto foes = targetsFor(owner, artilleryShot, target, miss, owner.artillery.location);
+        if (!foes.length || foes[0].unitId != target) return;
+        CombatHit hit;
+        hit.id = ++lastCast;
+        hit.caster = owner.artillery.unitId;
+        hit.origin = owner.artillery.location;
+        hit.spell = artilleryShot.spell;
+        hit.school = artilleryShot.school;
+        hit.begin = true;
+        hit.primary = hit.request.target = target;
+        hit.destination = foes[0].location;
+        auto shot = ActiveCast(&artilleryShot, hit, simulationTime, simulationTime, 1, 0, owner.botCredit);
+        resolvePulse(owner, shot, awards);
+    }
+
+    private void clearCombatEffects(WorldUnit owner)
+    {
+        owner.ongoing = null;
+        setStealth(owner, false);
+        owner.markedUntil = null;
+        if (owner.artillery.unitId)
+        {
+            owner.artillery.life = CreatureSpawn.Life.absent;
+            refreshCreatureVisibility(owner.artillery, false);
+            owner.artillery = CreatureSpawn.init;
+            owner.artilleryTarget = 0;
+            owner.botCredit = null;
+        }
+    }
+
+    private void setStealth(WorldUnit player, bool enabled)
+    {
+        if ((player.stealthCast != 0) == enabled) return;
+        if (enabled)
+        {
+            if (++lastCast == 0) ++lastCast;
+            if (++lastEffect == 0) ++lastEffect;
+            player.stealthCast = lastCast;
+            player.stealthEffect = lastEffect;
+        }
+        auto event = enabled ? PeerAction.stealthApplied : PeerAction.stealthRemoved;
+        foreach (viewer; units)
+            if (viewer.observe !is null && (viewer is player || player.id in viewer.viewers))
+                viewer.observe(event, player, MovementBatch.init, false);
+        if (!enabled) player.stealthCast = player.stealthEffect = 0;
+    }
+
+    bool enterStealth(WorldUnit player)
+    {
+        synchronized (this)
+        {
+            if (player.character.option.classId != stalkerClass || !player.health ||
+                actionSetStatus(player) != 1) return false;
+            setStealth(player, true);
+            return true;
         }
     }
 
@@ -1089,10 +1316,11 @@ final class LocalMap
             {
                 auto player = units.get(change.character, null);
                 if (!player || player.level >= change.level) continue;
+                auto previous = player.level;
                 player.currentLevel = change.level;
                 foreach (viewer; units)
                     if (viewer.observeLevel !is null && (viewer is player || player.id in viewer.viewers))
-                        viewer.observeLevel(player.id, change.level);
+                        viewer.observeLevel(player.id, previous, change.level);
             }
     }
 
@@ -1100,7 +1328,7 @@ final class LocalMap
     void show(WorldUnit unit, Observe observe, Hear hear, ObserveCreature observeCreature,
         ObserveHit observeHit, ObserveHealth observeHealth, ObserveLife observeLife,
         void delegate(const ref GroundLoot, LootEvent) observeLoot = null, bool delegate() saveDeath = null,
-        void delegate(uint, uint) observeLevel = null, void delegate(uint, uint, uint) observePower = null)
+        void delegate(uint, uint, uint) observeLevel = null, void delegate(uint, uint, uint) observePower = null)
     {
         synchronized (this)
         {
@@ -1161,6 +1389,7 @@ final class LocalMap
             auto current = unit.character.id in units;
             if (!current || *current !is unit)
                 return;
+            clearCombatEffects(unit);
             releaseOpponents(unit);
             foreach (other; units)
             {
@@ -1439,4 +1668,63 @@ unittest
     map.leave(player);
     map.tick(7000);
     assert(damage == 136); // no queued channel pulses from an old visit
+}
+
+unittest
+{
+    CreatureSpawn dummy;
+    dummy.home = dummy.location = CharacterLocation(3460, [0f, 0f, -3f], 0);
+    dummy.maxHealth = dummy.health = 1000;
+    dummy.trainingTarget = true;
+    auto map = new LocalMap([dummy]);
+    Character c;
+    c.id = 1;
+    c.totalXp = 2860;
+    c.option.classId = 7; // Spellslinger
+    c.location = CharacterLocation(3460, [0f, 0f, 0f], 0);
+    uint[] damage;
+    PeerAction[] petEvents;
+    void ready(WorldUnit player, bool observer = false)
+    {
+        player.update(MapRequest(MapAction.ready), (loc) {});
+        map.show(player, (action, other, movement, reset) {}, (speaker, line) {},
+            (ref const CreatureSpawn npc, PeerAction action) {
+                if (observer && npc.ownerUnitId) petEvents ~= action;
+            }, (hit, showCast) {
+                if (!observer && hit.resolve)
+                    foreach (impact; hit.impacts) damage ~= impact.damage;
+            }, (id, hp) {}, (unit) {});
+    }
+    auto caster = map.enter(c);
+    ready(caster);
+    CastRequest request;
+    assert(map.castAbility(caster, request, 20718) == CastResult.ok);
+    map.tick(1000);
+    assert(!damage.length);
+    caster.currentLocation.position[2] = -20; // original target is now behind the caster
+    map.tick(9000);
+    assert(damage == [10, 10, 10, 10, 10, 10, 10, 49]);
+    map.leave(caster);
+
+    c.option.classId = 2; // Engineer
+    auto engineer = map.enter(c);
+    ready(engineer);
+    c.id = 2;
+    auto observer = map.enter(c);
+    ready(observer, true);
+    assert(map.castAbility(engineer, request, 27002) == CastResult.ok);
+    assert(petEvents == [PeerAction.appeared]);
+    engineer.selectedCreature = map.creaturesByWorld[3460][0].unitId;
+    map.tick(11000);
+    assert(damage[$-1] == 20);
+    engineer.nextCast = MonoTime.init;
+    engineer.cooldowns.remove(27002); // advance the real-time summon cooldown
+    assert(map.castAbility(engineer, request, 27002) == CastResult.ok);
+    map.tick(11500);
+    assert(damage[$-1] == 17);
+    auto count = damage.length;
+    map.leave(engineer);
+    assert(petEvents == [PeerAction.appeared, PeerAction.disappeared]);
+    map.tick(20000);
+    assert(damage.length == count);
 }

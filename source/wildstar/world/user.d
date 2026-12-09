@@ -389,7 +389,7 @@ private final class UserSession : UserEndpoint
         quests = characters.quests(character.option.faction);
         visit = slot.enter(Arrival(character, characters.inventory(characterId), user.realm.name,
             health, user.privateWorkers.length != 0, route.id, quests,
-            characters.actionSet(characterId, character.option.classId)), this);
+            characters.actionSet(characterId, character.option.classId, character.level)), this);
         if (visit !is null) instanceId = route.id;
     }
 

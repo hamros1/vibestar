@@ -8,7 +8,7 @@ import wildstar.world.character;
 import wildstar.world.bag;
 import wildstar.world.loot;
 import wildstar.world.quest;
-import wildstar.world.combat : ActionSet, defaultSet, abilityFor;
+import wildstar.world.combat : ActionSet, defaultSet, abilityFor, slotLevels;
 import wildstar.world.experience;
 import wildstar.mysql : MySql, DbError;
 
@@ -261,17 +261,17 @@ final class CharacterStore
         db.execute!"UPDATE character_inventory SET stack_count=? WHERE guid=?"(item.count, item.guid);
     }
 
-    ActionSet actionSet(ulong id, uint classId)
+    ActionSet actionSet(ulong id, uint classId, uint level)
     {
         ActionSet set;
         auto rows = db.query!"SELECT slots FROM character_action_set WHERE character_id=?"(id);
         if (!rows.length) return defaultSet(classId);
         auto bytes = cast(const(ubyte)[])rows[0][0];
         enforce(bytes.length == set.slots.length * uint.sizeof, "Invalid stored action set");
-        foreach (ref slot; set.slots)
+        foreach (i, ref slot; set.slots)
         {
             slot = littleEndianToNative!uint(bytes[0 .. 4]);
-            if (slot && !abilityFor(classId, slot)) slot = 0;
+            if (slot && (level < slotLevels[i] || !abilityFor(classId, slot, level))) slot = 0;
             bytes = bytes[4 .. $];
         }
         return set;

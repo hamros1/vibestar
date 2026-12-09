@@ -49,9 +49,15 @@ ubyte[] creatureUnitCreate(const ref CreatureSpawn creature)
 {
     BitWriter b;
     b.put!32(creature.unitId);
-    b.put!6(0); // non-player unit
+    b.put!6(creature.ownerUnitId ? 24 : 0); // pet or non-player unit
     b.put!18(creature.creatureId);
-    b.put!8(0); // quest objective index
+    if (creature.ownerUnitId)
+    {
+        b.put!32(creature.ownerUnitId);
+        b.put!15(0);
+        b.wideString("");
+    }
+    else b.put!8(0); // quest objective index
     writeUnitState(b, creature.location, creature.health, creature.level, creature.faction,
         creature.displayId, cast(uint)creature.sampleTime, null,
         creature.trainingTarget || creature.meleeDamage ? creature.maxHealth : 0);

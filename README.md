@@ -146,6 +146,21 @@ World resolves casts against the practice creatures on its clock. A cast or chan
 
 Damage uses practice values with zero gear power. Targeting uses creature centers and simplified beam and cone geometry. Terrain collision for Gate, innate stances, interrupt armor, and higher tiers are outside this level-one action-bar implementation.
 
+### Level-four class unlocks
+
+At 2,860 total XP, the Ability Builder unlocks a fourth action slot and one new ability. Open it out of combat and assign the ability to an unlocked slot. User saves the layout in MySQL. Levels two and three keep the starting ability book.
+
+| Class | Ability | Local practice behavior |
+| --- | --- | --- |
+| Warrior | Leap | Jump forward and hit enemies near the landing point. |
+| Engineer | Artillerybot | Summon a bot that follows you and fires at your target. Use the same ability again to command a Barrage. |
+| Esper | Concentrated Blade | Spend one of two charges for a delayed strike that awards a psi point on hit. |
+| Medic | Fissure | Place a damaging field in front of you that exposes enemies to increased damage. |
+| Stalker | Analyze Weakness | Use `/say !stealth` out of combat, then mark enemies. Your attacks deal more damage to marked enemies, and killing one refreshes Analyze Weakness. |
+| Spellslinger | Ignite | Apply an eight-second burn. The final tick deals the most damage. |
+
+Leap uses flat-ground movement. Pet commands and stealth use the practice controls described above.
+
 ### Stalker combat practice
 
 Run `SOURCE sql/schema.sql` and `SOURCE sql/local_training_target.sql` in the realm database, then restart World. The second fixture places a hostile **Target Dummy** in world 3460, zone 5966 at `(145.397, -881.608, -417.391)`. It can share the area with the friendly Rowsdower.
