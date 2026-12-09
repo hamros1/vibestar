@@ -21,6 +21,7 @@ void listenUser(LocalRealm realm, DbConfig database, string creationTable, Prepa
         db.query!"SELECT owner FROM realm_tickets LIMIT 0"();
         db.query!"SELECT id,character_id,worker FROM practice_instance LIMIT 0"();
         db.query!"SELECT character_id FROM character_private_instance LIMIT 0"();
+        db.query!"SELECT claim_key,character_id FROM character_loot_receipt LIMIT 0"();
         db.query!"SELECT guid,item_id,bag_slot,stack_count FROM character_inventory LIMIT 0"();
     }
     auto world = bindLoopback(realm.port);

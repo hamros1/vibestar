@@ -1485,6 +1485,67 @@ class AuthSmokeTest(unittest.TestCase):
         with self.world_session() as a:
             self.assert_arrival(a, attacker, bag=[(guid, 8115, 0, 1)])
 
+    def test_bag_edits_survive_restart(self):
+        def location(slot, bag=1):
+            return bag | (slot << 9)
+
+        def move(src, dst):
+            return (location(src) | (location(dst) << 41)).to_bytes(11, "little")
+
+        def split(guid, dst, count):
+            return struct.pack("<Q", guid) + (location(dst) | (count << 41)).to_bytes(10, "little")
+
+        def stack(item, count, reason):
+            return 0x17f, struct.pack("<QIB", item, count, reason)
+
+        def query(sql):
+            return mysql(sql, self.database).strip()
+
+        # Supply the stack limit from the same fixture used on the local realm.
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        with self.world_session() as a:
+            _, owner = self.create(a, "Bag Pilot")
+            _, other = self.create(a, "Other Pilot")
+            record = self.roster(a)[0][0]
+            self.assertEqual(record[0], owner)
+            query("INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) VALUES " +
+                  f"({owner},0,8115,98),({owner},1,8115,12),({owner},2,8120,1),({other},0,8115,8)")
+            first, second, odd, foreign = map(int, query("SELECT guid FROM character_inventory ORDER BY guid").split())
+            # An old installation can still have receipts attached to the original stack.
+            query(f"INSERT INTO character_loot_claim VALUES (UNHEX(REPEAT('ab',16)),{second})")
+            query((ROOT / "sql/schema.sql").read_text())
+            query((ROOT / "sql/schema.sql").read_text())
+            bag = [(first, 8115, 0, 98), (second, 8115, 1, 12), (odd, 8120, 2, 1)]
+            self.assert_arrival(a, record, bag=bag)
+            a.send(0x149, location(0).to_bytes(6, "little"))  # still loading
+            self.assertEqual(a(0xf2, bytes(2), map_message=True)[0], 0x61)
+            self.assertEqual(a(0x17d, split(foreign, 3, 1)), (0x56a, struct.pack("<QI", 0, 0x1f)))
+            for slot, count in ((3, 0), (3, 12), (2, 1), (16, 1)):
+                self.assertEqual(a(0x17d, split(second, slot, count)),
+                                 (0x56a, struct.pack("<QI", second, 0x1f)))
+            self.assertEqual(a(0x149, location(0, bag=0).to_bytes(6, "little")),
+                             (0x56a, struct.pack("<QI", 0, 0x1f)))
+
+            op, body = a(0x17d, split(second, 3, 7), map_message=True)
+            self.assertEqual(op, 0x111)
+            new = struct.unpack_from("<Q", body)[0]
+            self.assert_bag_item(BitFields(body).read, new, 8115, 3, 7, 0)
+            self.assertEqual(a.receive(), stack(second, 5, 0))
+            self.assertEqual(a(0x182, move(3, 0)), stack(first, 100, 0x15))
+            self.assertEqual(a.receive(), stack(new, 5, 0x15))
+            self.assertEqual(a(0x182, move(1, 3)), stack(new, 10, 0x15))
+            self.assertEqual(a.receive(), (0x148, struct.pack("<QB", second, 0x15)))
+            self.assertEqual(a(0x182, move(0, 15)), (0x569, struct.pack("<QQ", first, 0x10f)))
+            self.assertEqual(a(0x182, move(15, 2)), (0x568, struct.pack("<QQQQ", first, 0x102, odd, 0x10f)))
+            self.assertEqual(a(0x149, location(15).to_bytes(6, "little")),
+                             (0x148, struct.pack("<QB", odd, 0x15)))
+            self.assertEqual(query("SELECT character_id FROM character_loot_receipt"), str(owner))
+            self.assertEqual(query(f"SELECT stack_count FROM character_inventory WHERE guid={foreign}"), "8")
+        self.stop()
+        self.start()
+        with self.world_session() as a:
+            self.assert_arrival(a, record, bag=[(first, 8115, 2, 100), (new, 8115, 3, 10)])
+
     def test_loot_range_stacking_and_bag_capacity(self):
         mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
         mysql(f"UPDATE creature_spawn SET x=34,y={START_POSITION[1]},z={START_POSITION[2]} WHERE id=3;"
@@ -2061,15 +2122,18 @@ class AuthSmokeTest(unittest.TestCase):
         self.stop()
         self.start()
         with self.world_session() as a:
-            enter(a, alpha, 2, 10)
-            giver, _ = npcs(a)
-            talk(a, giver)
-            # A full bag preserves the earned reward for a subsequent retry.
             mysql("INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) VALUES " +
                   ",".join(f"({alpha[0]},{slot},8115,100)" for slot in range(16)), self.database)
+            full_bag = [tuple(map(int, row.split())) for row in mysql(
+                f"SELECT guid,item_id,bag_slot,stack_count FROM character_inventory WHERE character_id={alpha[0]} "
+                "ORDER BY bag_slot", self.database).splitlines()]
+            enter(a, alpha, 2, 10, bag=full_bag)
+            giver, _ = npcs(a)
+            talk(a, giver)
             turn_in(a, aq)
             self.assertEqual(a.receive(), (0x106, b"\x1b"))
-            mysql(f"DELETE FROM character_inventory WHERE character_id={alpha[0]}", self.database)
+            self.assertEqual(a(0x149, fields((1, 9), (0, 32)), map_message=True),
+                             (0x148, struct.pack("<QB", full_bag[0][0], 0x15)))
             turn_in(a, aq)
             op, body = a.receive()
             self.assertEqual(op, 0x111)
@@ -2081,7 +2145,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.stop()
         self.start()
         with self.world_session() as a:
-            enter(a, alpha, 3, bag=[(guid, 8115, 0, 1)])
+            enter(a, alpha, 3, bag=[(guid, 8115, 0, 1), *full_bag[1:]])
 
     @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires private instances")
     def test_isolated_servicebots_and_saved_instance_loot(self):

@@ -15,6 +15,7 @@ import wildstar.protocol.loot : bagChanged, inventoryFull;
 import wildstar.world.port;
 import wildstar.world.party : Party, PartyPeer;
 import wildstar.protocol.party;
+import wildstar.protocol.bag;
 import wildstar.world.map : MapEvent, WorldUnit;
 import wildstar.world.outbox : WorldOutbox;
 import wildstar.protocol.characters : characterList, creationResult, selectionUnavailable, slotEntitlement;
@@ -229,6 +230,16 @@ private final class UserSession : UserEndpoint
                 user.whisper(this, readWhisper(inner.body));
                 return;
             }
+        }
+        if (inner.opcode == itemMove || inner.opcode == itemSplit || inner.opcode == itemDiscard)
+        {
+            synchronized (user)
+            {
+                if (user.online.get(name.toLower, null) !is this) return;
+            }
+            auto result = characters.editBag(characterId, readBagRequest(inner));
+            foreach (frame; bagUpdates(result)) send(frame);
+            return;
         }
         if (inner.opcode == groupInvite || inner.opcode == groupResponse || inner.opcode == groupLeave)
         {

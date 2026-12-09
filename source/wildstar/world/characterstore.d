@@ -5,6 +5,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.uni : toLower;
 import wildstar.world.character;
+import wildstar.world.bag;
 import wildstar.world.loot;
 import wildstar.world.quest;
 import wildstar.mysql : MySql, DbError;
@@ -135,15 +136,15 @@ final class CharacterStore
         // One slot allocator per character, including when two connections contend.
         enforce(db.query!"SELECT id FROM characters WHERE id=? FOR UPDATE"(drop.characterId).length == 1,
             "Missing inventory owner");
-        if (db.query!"SELECT item_guid FROM character_loot_claim WHERE claim_key=?"(drop.claimKey[]).length)
+        if (db.query!"SELECT character_id FROM character_loot_receipt WHERE claim_key=?"(drop.claimKey[]).length)
         {
             db.execute!"COMMIT"();
             return Pickup(PickupResult.alreadySaved);
         }
         auto pickup = grantItem(drop.characterId, drop.item.itemId, drop.item.stackLimit);
         if (pickup.result != PickupResult.full)
-            db.execute!"INSERT INTO character_loot_claim (claim_key,item_guid) VALUES (?,?)"(
-                drop.claimKey[], pickup.item.guid);
+            db.execute!"INSERT INTO character_loot_receipt (claim_key,character_id) VALUES (?,?)"(
+                drop.claimKey[], drop.characterId);
         db.execute!"COMMIT"();
         return pickup;
     }
@@ -159,7 +160,7 @@ final class CharacterStore
             if (item.itemId == itemId && item.count < stackLimit)
             {
                 ++item.count;
-                db.execute!"UPDATE character_inventory SET stack_count=? WHERE guid=?"(item.count, item.guid);
+                setCount(item);
                 pickup = Pickup(PickupResult.stacked, item);
                 break;
             }
@@ -176,6 +177,86 @@ final class CharacterStore
                 }
         }
         return pickup;
+    }
+
+    BagResult editBag(ulong owner, BagRequest request)
+    {
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        enforce(db.query!"SELECT id FROM characters WHERE id=? FOR UPDATE"(owner).length == 1, "Missing bag owner");
+        auto result = applyBagEdit(owner, request);
+        db.execute!"COMMIT"();
+        return result;
+    }
+
+    private BagResult applyBagEdit(ulong owner, BagRequest request)
+    {
+        BagItem src, dst;
+        foreach (item; inventory(owner))
+        {
+            if (request.action == BagAction.split ? item.guid == request.guid : item.slot == request.from)
+                src = item;
+            if (item.slot == request.to) dst = item;
+        }
+        if (!src.guid) return BagResult.init;
+        if (request.action == BagAction.discard)
+        {
+            db.execute!"DELETE FROM character_inventory WHERE guid=?"(src.guid);
+            return BagResult(BagChange.removed, src);
+        }
+        if (request.to >= bagSlots) return BagResult(BagChange.invalid, src);
+        if (request.action == BagAction.split)
+        {
+            if (dst.guid || !request.count || request.count >= src.count)
+                return BagResult(BagChange.invalid, src);
+            db.execute!(`INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count)
+                VALUES (?,?,?,?)`)(owner, request.to, src.itemId, request.count);
+            dst = BagItem(db.lastId, src.itemId, request.to, request.count);
+            src.count -= request.count;
+            setCount(src);
+            return BagResult(BagChange.split, src, dst);
+        }
+        if (src.slot == request.to) return BagResult(BagChange.unchanged);
+        if (!dst.guid)
+        {
+            src.slot = request.to;
+            db.execute!"UPDATE character_inventory SET bag_slot=? WHERE guid=?"(src.slot, src.guid);
+            return BagResult(BagChange.moved, src);
+        }
+        if (src.itemId == dst.itemId)
+        {
+            // Loot and quest awards currently supply the item definitions on the realm.
+            auto limit = db.query!(`SELECT COALESCE(MIN(capacity),1) FROM
+                (SELECT stack_limit AS capacity FROM creature_loot_template WHERE item_id=?
+                 UNION ALL SELECT reward_stack_limit FROM quest_template WHERE reward_item=?) limits`)(
+                src.itemId, src.itemId)[0][0].to!uint;
+            if (limit > 1)
+            {
+                import std.algorithm : min;
+                if (dst.count >= limit) return BagResult(BagChange.unchanged);
+                uint amount = min(src.count, limit - dst.count);
+                src.count -= amount;
+                dst.count += amount;
+                setCount(dst);
+                if (src.count) setCount(src);
+                else db.execute!"DELETE FROM character_inventory WHERE guid=?"(src.guid);
+                return BagResult(BagChange.merged, src, dst);
+            }
+        }
+        // Free one slot inside the transaction so the unique slot constraint also holds
+        // in a full bag. Reinsert the same GUID. Loot receipts have character lifetime.
+        import std.algorithm : swap;
+        swap(src.slot, dst.slot);
+        db.execute!"DELETE FROM character_inventory WHERE guid=?"(dst.guid);
+        db.execute!"UPDATE character_inventory SET bag_slot=? WHERE guid=?"(src.slot, src.guid);
+        db.execute!(`INSERT INTO character_inventory (guid,character_id,bag_slot,item_id,stack_count)
+            VALUES (?,?,?,?,?)`)(dst.guid, owner, dst.slot, dst.itemId, dst.count);
+        return BagResult(BagChange.swapped, src, dst);
+    }
+
+    private void setCount(BagItem item)
+    {
+        db.execute!"UPDATE character_inventory SET stack_count=? WHERE guid=?"(item.count, item.guid);
     }
 
     QuestTemplate[] quests(uint faction)

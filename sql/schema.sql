@@ -126,11 +126,24 @@ CREATE TABLE IF NOT EXISTS character_inventory (
     FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
 ) ENGINE=InnoDB AUTO_INCREMENT=8589934592;
 
+-- Legacy item-linked claims, retained for the receipt migration below.
 CREATE TABLE IF NOT EXISTS character_loot_claim (
     claim_key BINARY(16) PRIMARY KEY,
     item_guid BIGINT UNSIGNED NOT NULL,
     FOREIGN KEY (item_guid) REFERENCES character_inventory(guid) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+-- Receipts belong to the character, including after a claimed stack is removed.
+CREATE TABLE IF NOT EXISTS character_loot_receipt (
+    claim_key BINARY(16) PRIMARY KEY,
+    character_id BIGINT UNSIGNED NOT NULL,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- Preserve claims from installations which recorded the awarded item GUID.
+INSERT IGNORE INTO character_loot_receipt (claim_key,character_id)
+    SELECT c.claim_key,i.character_id FROM character_loot_claim c
+    JOIN character_inventory i ON i.guid=c.item_guid;
 
 -- Single-objective kill quests for the local realm.
 CREATE TABLE IF NOT EXISTS quest_template (

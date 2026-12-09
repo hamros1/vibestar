@@ -82,7 +82,7 @@ ubyte[] lootRemoved(uint source)
     return encodeFrame(0x08a1, b.bytes);
 }
 
-ubyte[] bagChanged(Pickup pickup)
+ubyte[] bagChanged(Pickup pickup, uint reason = lootReason)
 {
     BitWriter b;
     auto item = pickup.item;
@@ -90,10 +90,10 @@ ubyte[] bagChanged(Pickup pickup)
     {
         b.put!64(item.guid);
         b.put!32(item.count);
-        b.put!6(lootReason);
+        b.put!6(reason);
         return encodeFrame(0x017f, b.bytes);
     }
-    writeItem(b, item.guid, item.itemId, 1, item.slot, item.count, lootReason);
+    writeItem(b, item.guid, item.itemId, 1, item.slot, item.count, reason);
     return encodeFrame(0x0111, b.bytes);
 }
 

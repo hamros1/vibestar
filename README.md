@@ -143,6 +143,12 @@ Apply `sql/schema.sql` and `sql/local_practice_bot.sql`, then restart World. The
 
 User saves pickups in `character_inventory` and sends the saved item IDs, bag slots and stack counts on world entry. Broken Gears stack to 100. If all 16 base bag slots are occupied, a pickup can still fill a partial stack. A drop that cannot fit stays on the ground until it expires.
 
+### Managing bag slots
+
+Drag a bag item to an empty slot to move it, or onto a different item to exchange their slots. Dragging Broken Gears onto another stack fills the destination up to 100 and leaves any excess at the source. Use the client’s split-stack action to move part of a stack into an empty slot, or its destroy action to free a slot. These operations cover the 16 base inventory slots. User saves each change in MySQL before sending the inventory update.
+
+For an existing installation, stop User, apply `sql/schema.sql`, and restart User. The schema copies existing loot claims to character-owned receipts so that merging or discarding a stack keeps its pickups recorded.
+
 ### Noelia’s practice quest
 
 Apply `sql/schema.sql`, `sql/local_practice_bot.sql` and `sql/local_servicebot_quest.sql`, then restart User and the World workers together. Talk to **Noelia** near the Target Dummy in zone 5966 at `(150.397, -881.608, -421.391)`. Both factions can accept **Cryo Awakening Protocol**. The build-16042 journal asks for ten Holobots. On the local realm, killing Sabotaged Servicebots also counts toward those ten. Return to Noelia for one **Broken Gears**. This extra target and item reward are local practice settings.
