@@ -175,3 +175,28 @@ CREATE TABLE IF NOT EXISTS character_quest_credit (
     PRIMARY KEY (character_id, quest_id, kill_key),
     FOREIGN KEY (character_id, quest_id) REFERENCES character_quest(character_id, quest_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS character_experience (
+    character_id BIGINT UNSIGNED PRIMARY KEY,
+    total_xp INT UNSIGNED NOT NULL DEFAULT 0,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS character_kill_xp_receipt (
+    character_id BIGINT UNSIGNED NOT NULL,
+    kill_key BINARY(16) NOT NULL,
+    PRIMARY KEY (character_id,kill_key),
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS creature_kill_xp (
+    template_id INT UNSIGNED PRIMARY KEY,
+    amount INT UNSIGNED NOT NULL,
+    FOREIGN KEY (template_id) REFERENCES creature_template(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS quest_reward_xp (
+    quest_id SMALLINT UNSIGNED PRIMARY KEY,
+    amount INT UNSIGNED NOT NULL,
+    FOREIGN KEY (quest_id) REFERENCES quest_template(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

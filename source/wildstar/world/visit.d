@@ -12,6 +12,7 @@ import wildstar.protocol.loot;
 import wildstar.protocol.movement;
 import wildstar.world.combat;
 import wildstar.protocol.quest;
+import wildstar.protocol.experience;
 import wildstar.world.quest;
 import wildstar.world.creature : CreatureSpawn;
 import wildstar.world.loot;
@@ -167,7 +168,7 @@ final class SimulationVisit : WorldVisit
                 {
                     if (command.action == QuestAction.track || command.action == QuestAction.abandon ||
                         world.dialogCreature(unit, dialogUnit) == quest.giver)
-                        host.requestQuest(command);
+                        world.applyLevels(host.requestQuest(command));
                     break;
                 }
         }
@@ -180,7 +181,8 @@ final class SimulationVisit : WorldVisit
             {
                 host.arrived();
                 world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth,
-                    &observeLife, &observeLoot, &host.saveDeath);
+                    &observeLife, &observeLoot, &host.saveDeath,
+                    (id, level) => host.send(levelChanged(id, level)));
             }
             else if (event == MapEvent.logoutStarted)
                 host.send(logoutCountdown());

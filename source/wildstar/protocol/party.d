@@ -62,8 +62,8 @@ private void profile(ref BitWriter b, const ref MemberInfo info)
     b.put!14(c.option.race);
     b.put!14(c.option.classId);
     b.put!2(c.option.sex);
-    b.put!7(1); // level and effective level
-    b.put!7(1);
+    b.put!7(c.level); // level and effective level
+    b.put!7(c.level);
     b.put!3(c.choices.path);
     b.put!17(0);
     b.put!16(0);

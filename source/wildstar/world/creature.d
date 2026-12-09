@@ -18,7 +18,7 @@ struct CreatureSpawn
     ulong lifeDeadline;
     uint spawnId, unitId;
     uint creatureId, displayId, faction, level, health;
-    uint maxHealth;
+    uint maxHealth, killXp;
     bool trainingTarget;
     uint meleeDamage;
     LootTemplate loot;
@@ -109,12 +109,13 @@ CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
 {
     auto rows = db.query!(`SELECT s.id,t.creature_id,t.display_id,t.faction,t.level,t.health,
         s.world,s.zone,s.x,s.y,s.z,s.yaw,COALESCE(w.radius,0),training.template_id IS NOT NULL,
-        COALESCE(melee.damage,0),COALESCE(loot.item_id,0),COALESCE(loot.stack_limit,0),COALESCE(loot.quality,0)
+        COALESCE(melee.damage,0),COALESCE(loot.item_id,0),COALESCE(loot.stack_limit,0),COALESCE(loot.quality,0),COALESCE(xp.amount,0)
         FROM creature_spawn s JOIN creature_template t ON t.id=s.template_id
         LEFT JOIN creature_spawn_wander w ON w.spawn_id=s.id
         LEFT JOIN creature_training_target training ON training.template_id=t.id
         LEFT JOIN creature_melee melee ON melee.template_id=t.id
         LEFT JOIN creature_loot_template loot ON loot.template_id=t.id
+        LEFT JOIN creature_kill_xp xp ON xp.template_id=t.id
         WHERE s.realm=? ORDER BY s.id`)(realm);
     CreatureSpawn[] spawns;
     foreach (row; rows)
@@ -137,6 +138,7 @@ CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
         spawn.trainingTarget = row[13] == "1";
         spawn.meleeDamage = row[14].to!uint;
         spawn.loot = LootTemplate(row[15].to!uint, row[16].to!uint, row[17].to!uint);
+        spawn.killXp = row[18].to!uint;
         spawns ~= spawn;
     }
     return spawns;

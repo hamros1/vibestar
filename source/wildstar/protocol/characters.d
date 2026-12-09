@@ -58,7 +58,7 @@ private void writeCharacter(ref BitWriter body, ushort realm, const ref Characte
     body.put!5(c.option.race);
     body.put!5(c.option.classId);
     body.put!32(c.option.faction);
-    body.put!32(1); // level
+    body.put!32(c.level);
     body.put!32(0); // item visuals
     body.put!32(0); // equipped items
     body.put!15(c.location.world);

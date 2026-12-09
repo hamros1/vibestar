@@ -594,7 +594,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
-    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False):
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False, xp=0):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         if not transfer:
             client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
@@ -615,7 +615,7 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(state(6), 0x31)
         for guid, item_id, slot, count in bag:
             self.assert_bag_item(state, guid, item_id, slot, count, 0x31)
-        self.assertEqual(state(16 * 64 + 2 * 32), 0)
+        self.assertEqual((state(16 * 64), state(32), state(32)), (0, xp, 0))
         self.assertEqual(state(32), 0x100004 if cls == 5 else 0)
         self.assertEqual(state(2 * 32 + 3 + 16 + 32 + 14 + 16 + 32), 0)
         self.assertEqual((state(32), state(16), state(32)), (3, 0, 0xffffffff))
@@ -1376,6 +1376,8 @@ class AuthSmokeTest(unittest.TestCase):
 
     def test_practice_bot_death_and_respawn(self):
         mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        # Exercise the exact threshold without a quest or party.
+        mysql("INSERT INTO creature_kill_xp (template_id,amount) VALUES (50868,655)", self.database)
         home = (34, *START_POSITION[1:])
         mysql(f"UPDATE creature_spawn SET x=34,y={home[1]},z={home[2]} WHERE id=3", self.database)
         self.stop()
@@ -1445,6 +1447,9 @@ class AuthSmokeTest(unittest.TestCase):
                     self.assertEqual(a.receive(), death)
                 self.assertEqual(a.receive()[0], 0x804)
             source, item = self.loot_offer(a)
+            self.assertEqual(a.receive(), (0x1ac, struct.pack("<5I", 655, 0, 0, 2, bot)))
+            self.assertEqual(a.receive(), (0x938, struct.pack("<I", aid) + (10 | 2 << 5).to_bytes(5, "little")))
+            attacker = (*attacker[:6], 2, *attacker[7:])
             rejected(a, aid, 0x6a)  # corpse cannot take another hit
             self.assertEqual(b(0xf2, ready, map_message=True)[0], 0x61)
             self.assert_peer_appears(a, bid, observer)
@@ -1483,7 +1488,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.stop()
         self.start()
         with self.world_session() as a:
-            self.assert_arrival(a, attacker, bag=[(guid, 8115, 0, 1)])
+            self.assert_arrival(a, attacker, bag=[(guid, 8115, 0, 1)], xp=655)
 
     def test_bag_edits_survive_restart(self):
         def location(slot, bag=1):
@@ -1947,7 +1952,7 @@ class AuthSmokeTest(unittest.TestCase):
                              str(solo[0]))
 
     def test_servicebot_quest_shared_credit_and_reward(self):
-        for fixture in ("local_practice_bot", "local_servicebot_quest"):
+        for fixture in ("local_practice_bot", "local_servicebot_quest", "local_practice_xp"):
             mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
         # Ten independently killable Servicebots at the practice point exercise the native goal.
         pos = (145, -882, -417)
@@ -1977,8 +1982,8 @@ class AuthSmokeTest(unittest.TestCase):
                   (f"INSERT INTO character_private_instance VALUES ({char_id})" if private else ""), self.database)
             return self.roster(client, {char_id: (pos, 0, 5966)})[0][0]
 
-        def enter(client, record, state, progress=0, bag=(), tracked=True):
-            unit = self.assert_arrival(client, record, position=pos, yaw=0, bag=bag)
+        def enter(client, record, state, progress=0, bag=(), tracked=True, xp=0):
+            unit = self.assert_arrival(client, record, position=pos, yaw=0, bag=bag, xp=xp)
             self.assertEqual([client.receive()[0] for _ in range(3)], [0x111, 0x1a0, 0x19d])
             client.send(0x635, struct.pack("<I", unit), map_message=True)
             self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
@@ -2031,12 +2036,12 @@ class AuthSmokeTest(unittest.TestCase):
         def turn_in(client, quest):
             client.send(0x35d, fields((quest, 15), (0, 15), (0, 1)), map_message=True)
 
-        def expect_progress(client, quest, count):
+        def expect_kill_xp(client, bot):
             # Nearby clients can receive movement, combat and corpse removal before the journal update.
             while True:
                 op, body = client.receive()
-                if op == 0x361:
-                    self.assertEqual(body, fields((quest, 15), (0, 32), (count, 32)))
+                if op == 0x1ac:
+                    self.assertEqual(body, struct.pack("<5I", 70, 0, 0, 2, bot))
                     return
                 self.assertIn(op, (0x638, 0x7ff, 0x7f4, 0x247, 0x937, 0x7fe, 0x88c, 0x804, 0x355, 0x262))
 
@@ -2102,10 +2107,23 @@ class AuthSmokeTest(unittest.TestCase):
                 if i > 1:
                     time.sleep(1.05)
                 a.send(0x4db, struct.pack("<HIB", 0, bot, 1), map_message=True)
-                expect_progress(a, aq, i)
+                expect_kill_xp(a, bot)
                 if i != 2:
-                    expect_progress(b, bq, i if i == 1 else i - 1)
+                    expect_kill_xp(b, bot)
+                if i == 10:
+                    alpha = (*alpha[:6], 2, *alpha[7:])
+                    members = [alpha, partner] + ([spectator] if split else [])
+                    for client, me in ((a, alpha), (b, partner)):
+                        self.assert_party_roster(client, group, me, members)
+                self.assertEqual(a.receive(), (0x361, fields((aq, 15), (0, 32), (i, 32))))
+                if i != 2:
+                    self.assertEqual(b.receive(), (0x361, fields((bq, 15), (0, 32), (i if i == 1 else i - 1, 32))))
             self.assertEqual(a.receive(), state_change(aq, 2))
+            level_change = (0x938, fields((aid, 32), (10, 5), (2, 32)))
+            for client in (a, b):
+                self.assertEqual(client.receive(), level_change)
+            self.assertEqual(mysql("SELECT character_id,total_xp FROM character_experience ORDER BY character_id",
+                                   self.database).splitlines(), [f"{alpha[0]}\t700", f"{partner[0]}\t630"])
             self.assertEqual([progress_for(r) for r in (alpha, partner, spectator)], ["10", "9", "0"])
             b.send(0x364, fields((bq, 15), (0, 1)), map_message=True)
             # Fence the tracking change before stopping the services.
@@ -2118,7 +2136,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.stop()
         self.start()
         with self.world_session(bravo) as b:
-            enter(b, partner, 1, 9, tracked=False)
+            enter(b, partner, 1, 9, tracked=False, xp=630)
         self.stop()
         self.start()
         with self.world_session() as a:
@@ -2127,7 +2145,7 @@ class AuthSmokeTest(unittest.TestCase):
             full_bag = [tuple(map(int, row.split())) for row in mysql(
                 f"SELECT guid,item_id,bag_slot,stack_count FROM character_inventory WHERE character_id={alpha[0]} "
                 "ORDER BY bag_slot", self.database).splitlines()]
-            enter(a, alpha, 2, 10, bag=full_bag)
+            enter(a, alpha, 2, 10, bag=full_bag, xp=700)
             giver, _ = npcs(a)
             talk(a, giver)
             turn_in(a, aq)
@@ -2140,12 +2158,14 @@ class AuthSmokeTest(unittest.TestCase):
             guid = struct.unpack_from("<Q", body)[0]
             self.assert_bag_item(BitFields(body).read, guid, 8115, 0, 1, 0xf)
             self.assertEqual(a.receive(), state_change(aq, 3))
+            self.assertEqual(a.receive(), (0x1ac, struct.pack("<5I", 100, 0, 0, 3, 0)))
             turn_in(a, aq)
             talk(a, giver)
         self.stop()
         self.start()
         with self.world_session() as a:
-            enter(a, alpha, 3, bag=[(guid, 8115, 0, 1), *full_bag[1:]])
+            self.assertEqual(self.roster(a, {alpha[0]: (pos, 0, 5966)})[0], [alpha])
+            enter(a, alpha, 3, bag=[(guid, 8115, 0, 1), *full_bag[1:]], xp=800)
 
     @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires private instances")
     def test_isolated_servicebots_and_saved_instance_loot(self):

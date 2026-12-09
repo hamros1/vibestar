@@ -65,6 +65,11 @@ final class Party
         if (formed) p.send(partyJoined(id, p.info.character.id, roster()));
     }
 
+    void refreshMembers()
+    {
+        foreach (p; members) refresh(p);
+    }
+
     private void cancel(PartyPeer target)
     {
         invites = invites.filter!(p => p !is target).array;

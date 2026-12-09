@@ -3,7 +3,7 @@ module wildstar.world.quest;
 struct QuestTemplate
 {
     ushort id;
-    uint giver, target, alternateTarget, required, rewardItem, stackLimit;
+    uint giver, target, alternateTarget, required, rewardItem, stackLimit, rewardXp;
     bool credits(uint creature) const { return creature == target || (alternateTarget && creature == alternateTarget); }
 }
 
@@ -22,7 +22,7 @@ struct QuestCommand { QuestAction action; ushort id; bool tracked; }
 /// Candidates are living players on this map within credit distance of the dead creature.
 struct CreatureKill
 {
-    uint creature;
+    uint creature, unitId, xp;
     ubyte[16] key;
     ulong[] nearby;
 }

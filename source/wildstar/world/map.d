@@ -7,6 +7,7 @@ import std.math : abs, atan2, cos, sin;
 import wildstar.world.combat;
 import wildstar.world.loot;
 import wildstar.world.character : Character, CharacterLocation;
+import wildstar.world.experience;
 import wildstar.world.quest : CreatureKill;
 import wildstar.world.creature : CreatureSpawn;
 
@@ -63,6 +64,8 @@ final class WorldUnit
 {
     const uint id;
     const Character character;
+    private uint currentLevel;
+    uint level() const @safe { return currentLevel; }
     private CharacterLocation currentLocation;
     CharacterLocation location() const @safe { return currentLocation; }
     enum uint maxHealth = 1000;
@@ -85,6 +88,7 @@ final class WorldUnit
     private ObserveCreature observeCreature;
     private ObserveHit observeHit;
     private ObserveHealth observeHealth;
+    private void delegate(uint, uint) observeLevel;
     private MonoTime nextCast;
     private uint selectedCreature;
     private bool[uint] visibleCreatures;
@@ -102,6 +106,7 @@ final class WorldUnit
         this.map = map;
         this.id = id;
         this.character = character;
+        currentLevel = character.level;
         grantTicket = id;
         currentLocation = character.location;
         if (character.dead) currentHealth = 0;
@@ -613,11 +618,11 @@ final class LocalMap
         }
     }
 
-    CastResult castShred(WorldUnit caster, CastRequest request, void delegate(CreatureKill) report = null)
+    CastResult castShred(WorldUnit caster, CastRequest request, LevelChange[] delegate(CreatureKill) report = null)
     {
         CreatureKill kill;
         // User may access its database and other sessions after World releases the map lock.
-        scope (success) if (kill.creature) report(kill);
+        scope (success) if (kill.creature) applyLevels(report(kill));
         synchronized (this)
         {
             if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned ||
@@ -658,6 +663,8 @@ final class LocalMap
                     {
                         import std.uuid : randomUUID;
                         kill.creature = target.creatureId;
+                        kill.unitId = target.unitId;
+                        kill.xp = target.killXp;
                         kill.key = randomUUID().data;
                         foreach (id, player; units)
                             if (player.health && player.phase == WorldUnit.Phase.spawned &&
@@ -687,10 +694,25 @@ final class LocalMap
         }
     }
 
+    void applyLevels(LevelChange[] changes)
+    {
+        synchronized (this)
+            foreach (change; changes)
+            {
+                auto player = units.get(change.character, null);
+                if (!player || player.level >= change.level) continue;
+                player.currentLevel = change.level;
+                foreach (viewer; units)
+                    if (viewer.observeLevel !is null && (viewer is player || player.id in viewer.viewers))
+                        viewer.observeLevel(player.id, change.level);
+            }
+    }
+
     // The owner's entry-complete packet has already been queued.
     void show(WorldUnit unit, Observe observe, Hear hear, ObserveCreature observeCreature,
         ObserveHit observeHit, ObserveHealth observeHealth, ObserveLife observeLife,
-        void delegate(const ref GroundLoot, LootEvent) observeLoot = null, bool delegate() saveDeath = null)
+        void delegate(const ref GroundLoot, LootEvent) observeLoot = null, bool delegate() saveDeath = null,
+        void delegate(uint, uint) observeLevel = null)
     {
         synchronized (this)
         {
@@ -699,6 +721,7 @@ final class LocalMap
             unit.observeCreature = observeCreature;
             unit.observeHit = observeHit;
             unit.observeHealth = observeHealth;
+            unit.observeLevel = observeLevel;
             unit.observeLife = observeLife;
             unit.observeLoot = observeLoot;
             unit.saveDeath = saveDeath;
@@ -767,6 +790,7 @@ final class LocalMap
             unit.observeCreature = null;
             unit.observeHit = null;
             unit.observeHealth = null;
+            unit.observeLevel = null;
             unit.visibleCreatures = null;
             unit.viewers = null;
             units.remove(unit.character.id);

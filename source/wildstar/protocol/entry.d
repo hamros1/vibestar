@@ -40,7 +40,7 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!3(0); // PvP flags
     b.put!8(0); // premium tier
     b.put!14(0); // title
-    writeUnitState(b, player.location, player.health, 1, c.option.faction, 0,
+    writeUnitState(b, player.location, player.health, player.level, c.option.faction, 0,
         player.senderTime, player.activeMotion, player.maxHealth);
     return encodeFrame(0x0262, b.bytes);
 }
@@ -132,7 +132,7 @@ private ubyte[] initialPlayerState(const WorldUnit player, const(BagItem)[] bag)
     foreach (i; 0 .. 15)
         b.put!64(0); // currencies
     b.put!64(0); // money trade limit
-    b.put!32(0); // XP
+    b.put!32(player.character.totalXp); // cumulative XP at arrival
     b.put!32(0); // rest XP
     b.put!32(stalker ? 0x100004 : 0); // Class.StartingItemProficiencies
     b.put!64(0); // elder points

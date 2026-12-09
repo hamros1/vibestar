@@ -8,6 +8,7 @@ import wildstar.world.character;
 import wildstar.world.bag;
 import wildstar.world.loot;
 import wildstar.world.quest;
+import wildstar.world.experience;
 import wildstar.mysql : MySql, DbError;
 
 final class CharacterStore
@@ -263,9 +264,10 @@ final class CharacterStore
     {
         QuestTemplate[] found;
         foreach (row; db.query!(`SELECT id,giver_creature,target_creature,alternate_target,
-                required_kills,reward_item,reward_stack_limit FROM quest_template WHERE faction=? ORDER BY id`)(faction))
+                required_kills,reward_item,reward_stack_limit,COALESCE(x.amount,0) FROM quest_template q
+                LEFT JOIN quest_reward_xp x ON x.quest_id=q.id WHERE q.faction=? ORDER BY q.id`)(faction))
             found ~= QuestTemplate(row[0].to!ushort, row[1].to!uint, row[2].to!uint, row[3].to!uint,
-                row[4].to!uint, row[5].to!uint, row[6].to!uint);
+                row[4].to!uint, row[5].to!uint, row[6].to!uint, row[7].to!uint);
         return found;
     }
 
@@ -296,12 +298,35 @@ final class CharacterStore
             cast(uint)tracked, owner, quest);
     }
 
-    QuestCredit[] creditKill(ubyte[16] key, CreditTarget[] targets)
+    // Called inside the transaction that consumes the kill or quest reward.
+    private XpAward awardXp(ulong owner, uint requested)
+    {
+        if (!requested) return XpAward.init;
+        db.execute!(`INSERT INTO character_experience (character_id) VALUES (?)
+            ON DUPLICATE KEY UPDATE character_id=VALUES(character_id)`)(owner);
+        auto previous = db.query!"SELECT total_xp FROM character_experience WHERE character_id=? FOR UPDATE"(owner)[0][0].to!uint;
+        auto cap = levelThresholds[$-1];
+        if (previous >= cap) return XpAward.init;
+        import std.algorithm : min;
+        auto amount = min(requested, cap - previous);
+        auto total = previous + amount;
+        db.execute!"UPDATE character_experience SET total_xp=? WHERE character_id=?"(total, owner);
+        return XpAward(owner, amount, total);
+    }
+
+    QuestCredit[] creditKill(CreatureKill kill, CreditTarget[] targets, ulong[] xpOwners, out XpAward[] awards)
     {
         QuestCredit[] changes;
-        if (!targets.length) return changes;
+        if (!targets.length && !xpOwners.length) return changes;
         db.execute!"START TRANSACTION"();
         scope (failure) db.execute!"ROLLBACK"();
+        foreach (owner; xpOwners)
+            if (db.execute!(`INSERT IGNORE INTO character_kill_xp_receipt (character_id,kill_key)
+                VALUES (?,?)`)(owner, kill.key[]))
+            {
+                auto award = awardXp(owner, kill.xp);
+                if (award.amount) awards ~= award;
+            }
         foreach (target; targets)
         {
             auto owner = target.character;
@@ -310,7 +335,7 @@ final class CharacterStore
                 AND rewarded=0 AND progress<? FOR UPDATE`)(owner, quest.id, quest.required);
             if (!rows.length) continue;
             if (!db.execute!(`INSERT IGNORE INTO character_quest_credit (character_id,quest_id,kill_key)
-                VALUES (?,?,?)`)(owner, quest.id, key[])) continue;
+                VALUES (?,?,?)`)(owner, quest.id, kill.key[])) continue;
             auto progress = rows[0][0].to!uint + 1;
             db.execute!"UPDATE character_quest SET progress=? WHERE character_id=? AND quest_id=?"(progress, owner, quest.id);
             changes ~= QuestCredit(owner, quest.id, progress, progress == quest.required);
@@ -319,7 +344,7 @@ final class CharacterStore
         return changes;
     }
 
-    Pickup turnInQuest(ulong owner, QuestTemplate quest)
+    Pickup turnInQuest(ulong owner, QuestTemplate quest, out XpAward award)
     {
         db.execute!"START TRANSACTION"();
         scope (failure) db.execute!"ROLLBACK"();
@@ -331,7 +356,10 @@ final class CharacterStore
         {
             pickup = grantItem(owner, quest.rewardItem, quest.stackLimit);
             if (pickup.result != PickupResult.full)
+            {
                 db.execute!"UPDATE character_quest SET rewarded=1 WHERE character_id=? AND quest_id=?"(owner, quest.id);
+                award = awardXp(owner, quest.rewardXp);
+            }
         }
         db.execute!"COMMIT"();
         return pickup;
@@ -355,9 +383,10 @@ final class CharacterStore
 
     Character[] list(string owner, ushort realm)
     {
-        auto rows = db.query!(`SELECT id,name,creation_id,race,sex,class,faction,path,bones,
-                l.world,l.zone,l.x,l.y,l.z,l.yaw,d.character_id IS NOT NULL
+        auto rows = db.query!(`SELECT c.id,name,creation_id,race,sex,class,faction,path,bones,
+                l.world,l.zone,l.x,l.y,l.z,l.yaw,d.character_id IS NOT NULL,COALESCE(x.total_xp,0)
             FROM characters c LEFT JOIN character_locations l ON l.character_id=c.id
+            LEFT JOIN character_experience x ON x.character_id=c.id
             LEFT JOIN character_deaths d ON d.character_id=c.id
             WHERE c.owner=? AND c.realm=? ORDER BY c.id`)(owner, realm);
         Character[] roster;
@@ -386,6 +415,7 @@ final class CharacterStore
                 c.location.yaw = row[14].to!float;
             }
             c.dead = row[15] == "1";
+            c.totalXp = row[16].to!uint;
             roster ~= c;
         }
         return roster;

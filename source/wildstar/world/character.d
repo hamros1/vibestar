@@ -51,6 +51,12 @@ struct Character
     CreationOption option;
     CharacterLocation location = noviceStart;
     bool dead;
+    uint totalXp;
+    uint level() const pure @safe
+    {
+        import wildstar.world.experience : levelForXp;
+        return levelForXp(totalXp);
+    }
 }
 
 enum CreateStatus : ubyte { invalid = 1, created = 3, nameTaken = 6, full = 9, invalidName = 10 }

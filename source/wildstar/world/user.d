@@ -10,6 +10,8 @@ import wildstar.world.character : Character, InstanceRoute, partyInstanceBit, Ch
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
 import wildstar.world.quest;
+import wildstar.world.experience;
+import wildstar.protocol.experience;
 import wildstar.protocol.quest : questJournal, questState, objectiveUpdate;
 import wildstar.protocol.loot : bagChanged, inventoryFull;
 import wildstar.world.port;
@@ -498,11 +500,11 @@ private final class UserSession : UserEndpoint
         synchronized (user) partyPeer.info.character.location = location;
     }
 
-    override void requestQuest(QuestCommand command)
+    override LevelChange[] requestQuest(QuestCommand command)
     {
         synchronized (user)
         {
-            if (user.online.get(name.toLower, null) !is this) return;
+            if (user.online.get(name.toLower, null) !is this) return null;
             foreach (quest; quests)
             {
                 if (quest.id != command.id) continue;
@@ -511,34 +513,43 @@ private final class UserSession : UserEndpoint
                     case QuestAction.accept:
                         if (persistence.acceptQuest(characterId, quest.id))
                             send(questState(quest.id, QuestState.accepted));
-                        return;
+                        return null;
                     case QuestAction.abandon:
                         if (persistence.abandonQuest(characterId, quest.id))
                             send(questState(quest.id, QuestState.mentioned));
-                        return;
+                        return null;
                     case QuestAction.track:
                         persistence.trackQuest(characterId, quest.id, command.tracked);
-                        return;
+                        return null;
                     case QuestAction.turnIn:
-                        auto pickup = persistence.turnInQuest(characterId, quest);
+                        XpAward award;
+                        auto pickup = persistence.turnInQuest(characterId, quest, award);
                         if (pickup.result == PickupResult.full) send(inventoryFull());
                         else if (pickup.result != PickupResult.alreadySaved)
                         {
                             send(bagChanged(pickup));
                             send(questState(quest.id, QuestState.completed));
+                            if (award.amount)
+                            {
+                                auto levels = publishXp(award, XpReason.quest, 0);
+                                if (levels.length && partyPeer.party) partyPeer.party.refreshMembers();
+                                return levels;
+                            }
                         }
-                        return;
+                        return null;
                 }
             }
         }
+        return null;
     }
 
-    override void reportKill(CreatureKill kill)
+    override LevelChange[] reportKill(CreatureKill kill)
     {
         synchronized (user)
         {
-            if (user.online.get(name.toLower, null) !is this) return;
+            if (user.online.get(name.toLower, null) !is this) return null;
             CreditTarget[] eligible;
+            ulong[] xpOwners;
             auto party = partyPeer.party;
             foreach (id; kill.nearby)
             {
@@ -546,16 +557,35 @@ private final class UserSession : UserEndpoint
                 if (!peer || peer.instanceId != instanceId || user.online.get(peer.name.toLower, null) !is peer)
                     continue;
                 if (peer !is this && (!party || !party.formed || party !is peer.partyPeer.party)) continue;
+                if (kill.xp) xpOwners ~= id;
                 foreach (quest; peer.quests)
                     if (quest.credits(kill.creature)) eligible ~= CreditTarget(id, quest);
             }
-            foreach (change; persistence.creditKill(kill.key, eligible))
+            XpAward[] awards;
+            auto credits = persistence.creditKill(kill, eligible, xpOwners, awards);
+            LevelChange[] levels;
+            foreach (award; awards)
+                levels ~= user.reserved[award.character].publishXp(award, XpReason.kill, kill.unitId);
+            if (levels.length && party) party.refreshMembers();
+            foreach (change; credits)
             {
                 auto peer = user.reserved[change.character];
                 peer.send(objectiveUpdate(change.quest, change.progress));
                 if (change.achieved) peer.send(questState(change.quest, QuestState.achieved));
             }
+            return levels;
         }
+    }
+
+    // User publishes private XP and party data. World applies level changes to visible units.
+    private LevelChange[] publishXp(XpAward award, XpReason reason, uint target)
+    {
+        auto oldLevel = partyPeer.info.character.level;
+        partyPeer.info.character.totalXp = award.total;
+        send(experienceGained(award.amount, reason, target));
+        auto level = partyPeer.info.character.level;
+        if (oldLevel == level) return null;
+        return [LevelChange(characterId, level)];
     }
 
     override Pickup collect(GroundLoot drop)

@@ -155,6 +155,12 @@ Apply `sql/schema.sql`, `sql/local_practice_bot.sql` and `sql/local_servicebot_q
 
 Each living party member with the quest gets one kill credit within 50 units of the creature, in the same zone and instance. Each character turns in individually. User saves progress, tracking and completion in MySQL. A full bag leaves the reward available for a later turn-in.
 
+### Character experience
+
+After applying the schema and the Servicebot and Noelia fixtures, apply `sql/local_practice_xp.sql` and restart User and all World workers together. A Sabotaged Servicebot kill awards 70 XP to its killer and to living party members within 50 units in the same zone and instance. Players can earn kill XP before accepting the quest or after turning it in. Completing Noelia’s quest awards another 100 XP once, together with the bag item. These amounts are local practice settings.
+
+The roster, XP bar and live player level use the cumulative thresholds from build 16042’s `XpPerLevel` table. Level two begins at 655 XP. Starting at zero, ten kills and one turn-in leave the character at 800 total XP, or 145 into level two. Existing characters start at zero XP. The experience curve ends at level 50.
+
 ### Local chat
 
 Type `/say Hello` after entering the world. Players in the same world on the same realm hear plain-text messages from up to 155 units away, measured in three dimensions from the speaker’s current position. This range applies even across zone boundaries. The speaker receives one acknowledgement, including when speaking alone. Each nearby listener receives the line with the speaker’s character name and live unit ID. Lines can contain up to 499 UTF-16 code units. [Local chat protocol and routing](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/Chat/MapChat.cs)
