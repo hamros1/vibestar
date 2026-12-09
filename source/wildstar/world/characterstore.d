@@ -89,7 +89,10 @@ final class CharacterStore
     InstanceRoute practiceInstance(ulong characterId)
     {
         auto rows = db.query!"SELECT id,worker FROM practice_instance WHERE character_id=?"(characterId);
-        return rows.length ? InstanceRoute(rows[0][0].to!ulong, rows[0][1]) : InstanceRoute.init;
+        if (!rows.length) return InstanceRoute.init;
+        auto id = rows[0][0].to!ulong;
+        enforce(id > 0 && id < partyInstanceBit, "Invalid personal instance ID");
+        return InstanceRoute(id, rows[0][1]);
     }
 
     InstanceRoute assignInstance(ulong characterId, string worker)

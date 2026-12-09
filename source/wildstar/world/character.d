@@ -7,6 +7,9 @@ import std.exception : enforce;
 import std.file : read;
 import std.utf : toUTF16;
 
+/// Personal instance IDs come from MySQL. Live party instances use a separate range.
+enum partyInstanceBit = 1UL << 63;
+
 struct InstanceRoute
 {
     ulong id;

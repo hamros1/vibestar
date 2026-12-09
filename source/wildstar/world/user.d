@@ -6,7 +6,7 @@ import std.exception : enforce;
 import std.socket : Socket;
 import std.stdio : stderr;
 import std.uni : toLower;
-import wildstar.world.character : Character, InstanceRoute, CharacterLocation, CreationCatalog, CreateResult, CreateStatus;
+import wildstar.world.character : Character, InstanceRoute, partyInstanceBit, CharacterLocation, CreationCatalog, CreateResult, CreateStatus;
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
 import wildstar.world.port;
@@ -283,7 +283,7 @@ private final class UserSession : UserEndpoint
                 if (c.id == id && c.option.canSpawn)
                 {
                     name = c.choices.name;
-                    partyPeer = new PartyPeer(c, &send);
+                    synchronized (user) partyPeer = new PartyPeer(c, &send);
                     InstanceRoute route;
                     auto slot = reserveDestination(characters.inPrivateInstance(id), route);
                     scope (exit) slot.close();
@@ -321,7 +321,30 @@ private final class UserSession : UserEndpoint
     {
         if (!practice) return user.prepare(null);
 
+        Party party;
+        synchronized (user) party = partyPeer.party && partyPeer.party.formed ? partyPeer.party : null;
+        if (party)
+        {
+            // Reserve outside the realm lock. Concurrent arrivals must use the
+            // same worker, even when the first worker in the pool is unavailable.
+            synchronized (party)
+            {
+                route = party.practice;
+                auto slot = reserveWorker(party.id, route);
+                if (slot.enter !is null && !route.id)
+                {
+                    route.id = partyInstanceBit | party.id;
+                    party.practice = route;
+                }
+                return slot;
+            }
+        }
         route = characters.practiceInstance(characterId);
+        return reserveWorker(characterId, route);
+    }
+
+    private Admission reserveWorker(ulong owner, ref InstanceRoute route)
+    {
         auto workers = user.privateWorkers;
         if (route.id)
             return workers.canFind(route.worker) ? user.prepare(route.worker) : Admission.init;
@@ -330,7 +353,7 @@ private final class UserSession : UserEndpoint
         // its stored worker remains authoritative even if the configured order changes.
         foreach (offset; 0 .. workers.length)
         {
-            auto name = workers[((characterId - 1) % workers.length + offset) % workers.length];
+            auto name = workers[((owner - 1) % workers.length + offset) % workers.length];
             auto slot = user.prepare(name);
             if (slot.enter !is null)
             {
@@ -377,7 +400,9 @@ private final class UserSession : UserEndpoint
             {
                 enter(destination, route, c, health);
                 enforce(visit !is null, "Destination refused the transfer");
-                characters.setPrivateInstance(characterId, instanceId != 0);
+                // Party membership ends on logout. The next login from a party
+                // visit starts in public at the last committed location.
+                characters.setPrivateInstance(characterId, instanceId != 0 && !(instanceId & partyInstanceBit));
                 notifyArrival = true;
                 return;
             }
@@ -389,7 +414,8 @@ private final class UserSession : UserEndpoint
         user.arrive(this);
         if (notifyArrival)
         {
-            notice(instanceId ? "Entered the private test instance." : "Returned to the public instance.");
+            if (instanceId & partyInstanceBit) notice("Entered the party practice instance.");
+            else notice(instanceId ? "Entered the private test instance." : "Returned to the public instance.");
             notifyArrival = false;
         }
     }

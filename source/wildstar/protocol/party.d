@@ -10,6 +10,7 @@ import wildstar.world.character : Character;
 
 enum ushort groupInvite = 0x416, groupResponse = 0x41a, groupLeave = 0x42b;
 enum partyLimit = 5;
+private enum uint canInvite = 1 << 1;
 enum InviteResult : ubyte { sent, declined, accepted, denied, missing = 5, grouped, pending,
     expiredInviter, invited, expiredInvitee, wrongRealm = 12, full, self = 15 }
 enum LeaveReason : ubyte { disconnected = 2, left, disband }
@@ -88,9 +89,7 @@ private void profile(ref BitWriter b, const ref MemberInfo info)
 private void member(ref BitWriter b, const ref MemberInfo info, bool leader)
 {
     identity(b, info.character.id);
-    uint permissions = 1 << 13; // mark targets
-    if (leader) permissions |= 6; // invite and remove members
-    b.put!32(permissions);
+    b.put!32(leader ? canInvite : 0);
     profile(b, info);
     b.put!32(info.index);
 }
@@ -173,4 +172,15 @@ ubyte[] leaderChanged(ulong group, const ref MemberInfo leader)
     b.put!32(leader.index);
     identity(b, leader.character.id);
     return encodeFrame(0x447, b.bytes);
+}
+
+ubyte[] leaderPermissions(ulong group, const ref MemberInfo leader)
+{
+    BitWriter b;
+    b.put!64(group);
+    b.put!32(leader.index);
+    identity(b, leader.character.id);
+    b.put!32(canInvite);
+    b.put!1(1); // promotion
+    return encodeFrame(0x437, b.bytes);
 }

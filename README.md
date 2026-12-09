@@ -149,7 +149,11 @@ Type `/say Hello` after entering the world. Players in the same world on the sam
 
 ### Parties
 
-Use the client's group invitation by character name. The invitee can accept or decline in the group dialog. User maintains the five-character roster, publishes party membership for visible units, and keeps the group together during World transfers. The leader can invite or disband. Members can leave individually. Logging out releases the member, a remaining group of two or more elects its next leader, and a party with one remaining member disbands. Invitations expire after one minute.
+Use the client's group invitation by character name. The invitee can accept or decline in the group dialog. User maintains the five-character roster, publishes party membership for visible units, and keeps the group together during World transfers. The leader can invite or disband. Members can leave individually. Logging out releases the member. When the leader leaves, the next member leads if at least two members remain. A party with one remaining member disbands. Invitations expire after one minute. [Build-16042 group packet layouts](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.Codec/Facts/wire-facts-16042.jsonl)
+
+At the Target Dummy, each party member can use `/say !portal` from the public instance to enter the party’s shared practice map. The first reservation pins a private worker for this party. Members keep the same party and map when the leader changes. In combat both members see the same Servicebot health and death. The character landing the killing blow receives the drop. Solo practice maps keep their own creatures and loot.
+
+Using the portal inside any private map returns you to public. Leaving or disbanding a party ends new admissions to its map for departing members. Characters already inside can finish their visit. Logging out of a party map ends party membership and returns the character to public on the next login at the saved position. Personal map assignments and collected items remain in MySQL.
 
 ### Private whispers
 

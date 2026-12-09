@@ -1028,7 +1028,7 @@ class AuthSmokeTest(unittest.TestCase):
         b.read(12)
         for i, record in enumerate(records, 1):
             self.assertEqual((b.read(14), b.read(64)), (1, record[0]))
-            self.assertEqual(b.read(32), 0x2006 if i == 1 else 0x2000)
+            self.assertEqual(b.read(32), 2 if i == 1 else 0)
             self.assert_party_profile(b, record)
             self.assertEqual(b.read(32), i)
         self.assertEqual((b.read(14), b.read(64), b.read(14), b.read(32)), (1, records[0][0], 1, 0))
@@ -1776,6 +1776,114 @@ class AuthSmokeTest(unittest.TestCase):
                 ready(reconnect, aid, public_notice)
                 self.assert_peer_appears(b, aid, alpha, position, 0)
                 self.assert_peer_appears(reconnect, bid, bravo, position, 0)
+
+    @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires private instances")
+    def test_party_portal_and_shared_combat(self):
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        mysql("UPDATE creature_template SET health=50 WHERE id=50868;"
+              "UPDATE creature_spawn SET x=145,y=-882,z=-417 WHERE id=3", self.database)
+        self.stop()
+        self.start(private_workers=("_first", "_second"))
+        for account in ("bravo@example.test", "solo@example.test"):
+            self.create_account(account, PASSWORD)
+        pos = (145, -882, -417)
+        ready = struct.pack("<H", 5966)
+
+        def arrival(client, record, transfer=False):
+            unit = self.assert_arrival(client, record, position=pos, yaw=0, transfer=transfer)
+            self.assertEqual([client.receive()[0] for _ in range(3)], [0x111, 0x1a0, 0x19d])
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+            self.assertEqual(client(0xf2, ready, map_message=True), (0x61, b""))
+            return unit
+
+        def bot_spawn(client):
+            op, body = client.receive()
+            self.assertEqual(op, 0x262)
+            bits = BitFields(body)
+            unit = bits.read(32)
+            self.assertEqual((bits.read(6), bits.read(18)), (0, 39994))
+            bits.read(16)
+            self.assertEqual((bits.read(5), bits.read(5), bits.read(2), bits.read(32)), (2, 0, 0, 50))
+            return unit
+
+        def create(client, name):
+            status, char_id = self.create(client, name)
+            self.assertEqual(status, 3)
+            mysql(f"UPDATE characters SET class=5 WHERE id={char_id};"
+                  f"INSERT INTO character_locations VALUES ({char_id},3460,5966,145,-882,-417,0)", self.database)
+            record, = self.roster(client, {char_id: (pos, 0, 5966)})[0]
+            return record, arrival(client, record)
+
+        def portal(client, record, unit, visible):
+            send_say(client, 1, "!portal")
+            self.assert_chat_accepted(client, 1, record[1], unit)
+            for leaving in visible:
+                self.assertEqual(client.receive(), (0x355, struct.pack("<IB", leaving, 0)))
+            self.assertEqual(client.receive(), (0x639, b""))
+            return arrival(client, record, transfer=True)
+
+        def hit(caster, target, hp, observer=None):
+            caster.send(0x4db, struct.pack("<HIB", 0, target, 1), map_message=True)
+            hit_frames = [caster.receive() for _ in range(5)]
+            self.assertEqual([op for op, _ in hit_frames], [0x7ff, 0x7f4, 0x247, 0x937, 0x7fe])
+            self.assertEqual(hit_frames[3][1], struct.pack("<IIB", target, hp, hp == 0))
+            if observer:
+                self.assertEqual([observer.receive() for _ in range(5)], hit_frames)
+            if not hp:
+                death = (0x88c, struct.pack("<IBI", target, 1, 0))
+                self.assertEqual(caster.receive(), death)
+                self.assertEqual(observer.receive(), death)
+            self.assertEqual(caster.receive()[0], 0x804)
+
+        with (self.world_session() as a, self.world_session("bravo@example.test", PASSWORD) as b,
+              self.world_session("solo@example.test", PASSWORD) as c):
+            solo, cid = create(c, "Solo Pilot")
+            cid = portal(c, solo, cid, [bot_spawn(c)])
+            self.assert_chat_received(c, "Entered the private test instance.", (0, ""), 0, channel=2)
+            solo_bot = bot_spawn(c)
+
+            alpha, aid = create(a, "Alpha Pilot")
+            public_bot = bot_spawn(a)
+            bravo, bid = create(b, "Bravo Pilot")
+            self.assert_peer_appears(a, bid, bravo, pos, 0)
+            self.assert_peer_appears(b, aid, alpha, pos, 0)
+            self.assertEqual(bot_spawn(b), public_bot)
+            group = self.party_invite(a, b, [alpha], bravo[1])
+            b.send(0x41a, struct.pack("<QB4x", group, 1))
+            self.assert_invite_result(a, group, bravo[1], 2)
+            for client, me in ((a, alpha), (b, bravo)):
+                self.assert_party_roster(client, group, me, [alpha, bravo])
+                self.assert_associations(client, group, [aid, bid])
+
+            old = aid
+            aid = portal(a, alpha, aid, [bid, public_bot])
+            self.assertEqual(b.receive(), (0x355, struct.pack("<IB", old, 0)))
+            self.assert_party_roster(a, group, alpha, [alpha, bravo])
+            self.assert_associations(a, group, [aid])
+            self.assert_chat_received(a, "Entered the party practice instance.", (0, ""), 0, channel=2)
+            bot = bot_spawn(a)
+            bid = portal(b, bravo, bid, [public_bot])
+            self.assert_party_roster(b, group, bravo, [alpha, bravo])
+            self.assert_associations(b, group, [bid])
+            self.assert_chat_received(b, "Entered the party practice instance.", (0, ""), 0, channel=2)
+            self.assert_peer_appears(b, aid, alpha, pos, 0)
+            self.assert_associations(b, group, [aid])
+            self.assertEqual(bot_spawn(b), bot)
+            self.assert_peer_appears(a, bid, bravo, pos, 0)
+            self.assert_associations(a, group, [bid])
+
+            hit(a, bot, 25, b)
+            hit(b, bot, 0, a)
+            source, item = self.loot_offer(b)
+            op, body = b(0x1ad, map_message=True)
+            self.assertEqual(op, 0x111)
+            guid = struct.unpack_from("<Q", body)[0]
+            self.assert_bag_item(BitFields(body).read, guid, 8115, 0, 1, 0xf)
+            self.assert_loot_removed(b, source, item, bid)
+            hit(c, solo_bot, 25)
+            self.assertEqual(mysql("SELECT character_id FROM practice_instance", self.database).strip(), str(solo[0]))
+            self.assertEqual(mysql("SELECT character_id FROM character_private_instance", self.database).strip(),
+                             str(solo[0]))
 
     @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires private instances")
     def test_isolated_servicebots_and_saved_instance_loot(self):

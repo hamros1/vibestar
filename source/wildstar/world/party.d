@@ -1,12 +1,12 @@
 module wildstar.world.party;
 
 import core.time : MonoTime, seconds;
-import std.algorithm : filter;
+import std.algorithm : any, filter;
 import std.array : array;
 import std.bitmanip : littleEndianToNative;
 import std.uuid : randomUUID;
 import wildstar.protocol.party;
-import wildstar.world.character : Character;
+import wildstar.world.character : Character, InstanceRoute;
 
 /// Party operations run under the realm's session-directory lock. Peers survive a
 /// World transfer, but belong to exactly one character selection.
@@ -28,19 +28,25 @@ final class PartyPeer
 final class Party
 {
     immutable ulong id;
+    // The first worker reservation pins this route for the lifetime of the party.
+    InstanceRoute practice;
     private PartyPeer[] members, invites;
-    private uint nextIndex = 1;
 
     private this(PartyPeer founder)
     {
         auto uuid = randomUUID();
-        id = (littleEndianToNative!ulong(uuid.data[0 .. 8]) & long.max) | 1UL;
+        // Keep IDs exactly representable when an addon passes one through Lua.
+        auto value = littleEndianToNative!ulong(uuid.data[0 .. 8]) & ((1UL << 53) - 1);
+        id = value ? value : 1;
         add(founder);
     }
 
     private void add(PartyPeer peer)
     {
-        peer.info.index = nextIndex++;
+        assert(members.length < partyLimit);
+        uint slot = 1;
+        while (members.any!(m => m.info.index == slot)) ++slot;
+        peer.info.index = slot;
         peer.party = this;
         members ~= peer;
     }
@@ -85,12 +91,17 @@ final class Party
         group.prune();
     }
 
+    private static void expireInvitations(PartyPeer peer)
+    {
+        expire(peer);
+        if (peer.party)
+            foreach (waiting; peer.party.invites) expire(waiting);
+    }
+
     static void invite(PartyPeer sender, PartyPeer target, string name, bool local)
     {
-        expire(sender);
-        if (target) expire(target);
-        if (sender.party)
-            foreach (waiting; sender.party.invites) expire(waiting);
+        expireInvitations(sender);
+        if (target) expireInvitations(target);
 
         auto group = sender.party;
         InviteResult result;
@@ -164,7 +175,11 @@ final class Party
         foreach (remaining; members)
         {
             remaining.send(memberRemoved(id, who.info.character.id, reason));
-            if (leader) remaining.send(leaderChanged(id, members[0].info));
+            if (leader)
+            {
+                remaining.send(leaderChanged(id, members[0].info));
+                remaining.send(leaderPermissions(id, members[0].info));
+            }
         }
     }
 
@@ -173,4 +188,41 @@ final class Party
         if (p.pending) respond(p, p.pending.id, false);
         if (p.party) p.party.leave(p, false, LeaveReason.disconnected);
     }
+}
+
+unittest
+{
+    PartyPeer[] players;
+    foreach (i; 0 .. 6)
+    {
+        Character c;
+        c.id = i + 1;
+        players ~= new PartyPeer(c, (frame) {});
+    }
+    auto leader = players[0];
+    Party.invite(leader, players[1], "", true);
+    auto stale = leader.party.id;
+    players[1].expires = MonoTime.currTime;
+    Party.respond(players[1], stale, true);
+    assert(!leader.party && !players[1].party);
+
+    foreach (player; players[1 .. 5])
+    {
+        Party.invite(leader, player, "", true);
+        Party.respond(player, leader.party.id, true);
+    }
+    auto party = leader.party;
+    party.practice = InstanceRoute(party.id | (1UL << 63), "practice");
+    Party.invite(leader, players[5], "", true);
+    assert(players[5].pending is null);
+    Party.disconnected(leader);
+    assert(party.members.length == 4 && party.members[0] is players[1]);
+    Party.invite(players[2], players[5], "", true);
+    assert(players[5].pending is null);
+    Party.invite(players[1], players[5], "", true);
+    Party.respond(players[5], party.id, true);
+    assert(players[5].party is party && players[5].info.index == 1);
+    assert(party.practice.worker == "practice");
+    party.leave(players[1], true, LeaveReason.disband);
+    foreach (player; players) assert(player.party is null);
 }
