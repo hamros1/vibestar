@@ -346,6 +346,11 @@ private ubyte[] spellGo(const ref CombatHit hit, uint stealthEffect = 0)
 
 ubyte[][] stealthState(uint player, CharacterLocation location, uint castId, uint effect, bool enabled)
 {
+    // Build 16042 checks the unit's stealth state separately from its active buffs.
+    BitWriter state;
+    state.put!32(player);
+    state.put!1(enabled);
+    auto toggle = encodeFrame(0x8f5, state.bytes);
     BitWriter b;
     if (!enabled)
     {
@@ -353,7 +358,7 @@ ubyte[][] stealthState(uint player, CharacterLocation location, uint castId, uin
         b.put!32(player);
         BitWriter finish;
         finish.put!32(castId);
-        return [encodeFrame(0x813, b.bytes), encodeFrame(0x7fe, finish.bytes)];
+        return [toggle, encodeFrame(0x813, b.bytes), encodeFrame(0x7fe, finish.bytes)];
     }
     CombatHit hit;
     hit.id = castId;
@@ -365,7 +370,7 @@ ubyte[][] stealthState(uint player, CharacterLocation location, uint castId, uin
     b.put!32(castId);
     b.put!32(player);
     b.put!32(0);
-    return [spellStart(hit), spellGo(hit, effect), encodeFrame(0x80f, b.bytes)];
+    return [toggle, spellStart(hit), spellGo(hit, effect), encodeFrame(0x80f, b.bytes)];
 }
 
 ubyte[][] abilityHit(const ref CombatHit hit)

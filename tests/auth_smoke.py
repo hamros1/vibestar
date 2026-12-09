@@ -1388,6 +1388,7 @@ class AuthSmokeTest(unittest.TestCase):
                         r = BitFields(until(client, 0x7fc)).read
                         self.assertEqual((r(32),r(18),r(9)), (8,38803,0x42))
                         send_say(client, 2, "!stealth")
+                        self.assertEqual(until(client, 0x8f5), struct.pack("<IB", me, 1))
                         until(client, 0x80f)
                         self.assert_chat_accepted(client, 2, record[1], me)
                     client.send(0x9a, struct.pack("<IHIB", 9, 3, dummy, 1), map_message=True)
@@ -1406,6 +1407,7 @@ class AuthSmokeTest(unittest.TestCase):
                         until(client, 0x7fe)
                         time.sleep(.6)
                         client.send(0x9a, struct.pack("<IHIB", 10, 0, dummy, 1), map_message=True)
+                        self.assertEqual(until(client, 0x8f5), struct.pack("<IB", me, 0))
                         r = BitFields(until(client, 0x247)).read
                         self.assertEqual((r(6),r(32)), (3,30))
                     else:
