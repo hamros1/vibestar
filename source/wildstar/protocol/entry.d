@@ -5,7 +5,7 @@ import std.bitmanip : littleEndianToNative;
 import std.exception : enforce;
 import wildstar.world.character : CharacterLocation;
 import wildstar.world.creature : CreatureSpawn;
-import wildstar.world.combat : stalkerClass, maxSuitPower;
+import wildstar.world.combat : Kit, kitFor;
 import wildstar.protocol.loot : writeItem;
 import wildstar.world.loot : GroundLoot, BagItem;
 import wildstar.world.map : WorldUnit, MapRequest, MapAction, MovementCommand;
@@ -41,7 +41,7 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!8(0); // premium tier
     b.put!14(0); // title
     writeUnitState(b, player.location, player.health, player.level, c.option.faction, 0,
-        player.senderTime, player.activeMotion, player.maxHealth, c.option.classId == stalkerClass ? player.suitPower : -1);
+        player.senderTime, player.activeMotion, player.maxHealth, kitFor(c.option.classId), player.resource);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -69,19 +69,19 @@ ubyte[] groundLootCreate(const ref GroundLoot drop)
 }
 
 private void writeUnitState(ref BitWriter b, CharacterLocation location, uint health, uint level,
-    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, int power = -1)
+    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, immutable(Kit)* kit = null, uint power = 0)
 {
     b.put!8(0); // unit flags
-    b.put!5(power >= 0 ? 3 : 2);
+    b.put!5(kit !is null ? 3 : 2);
     b.put!5(0); // health stat
     b.put!2(0); // integer
     b.put!32(health);
     b.put!5(10); // level stat
     b.put!2(0);
     b.put!32(level);
-    if (power >= 0)
+    if (kit !is null)
     {
-        b.put!5(5); // Resource3
+        b.put!5(kit.resourceStat);
         b.put!2(1); // float
         b.putFloat(power);
     }
@@ -98,18 +98,18 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
     b.put!1(0);
     foreach (ref cmd; motion)
         if (cmd.length) writeCommand(b, cmd);
-    b.put!8((maxHealth ? 1 : 0) + (power >= 0 ? 1 : 0));
+    b.put!8((maxHealth ? 1 : 0) + (kit !is null ? 1 : 0));
     if (maxHealth)
     {
         b.put!8(7); // maximum health, base and current property value
         b.putFloat(maxHealth);
         b.putFloat(maxHealth);
     }
-    if (power >= 0)
+    if (kit !is null)
     {
-        b.put!8(12); // ResourceMax3
-        b.putFloat(maxSuitPower);
-        b.putFloat(maxSuitPower);
+        b.put!8(kit.resourceStat + 7); // corresponding ResourceMax property
+        b.putFloat(kit.maximum);
+        b.putFloat(kit.maximum);
     }
     b.put!7(0); // item visuals
     b.put!9(0); // active spells
@@ -132,13 +132,13 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
 private ubyte[] initialPlayerState(const WorldUnit player, const(BagItem)[] bag)
 {
     BitWriter b;
-    bool stalker = player.character.option.classId == stalkerClass;
-    b.put!32(bag.length + stalker); // equipped items and bag contents
-    if (stalker)
+    auto kit = kitFor(player.character.option.classId);
+    b.put!32(bag.length + (kit !is null)); // equipped items and bag contents
+    if (kit !is null)
     {
         // CharacterCreation equipment for build 16042. The stock HUD waits for slot 16.
-        uint claws = player.character.option.faction == 167 ? 81349 : 81355;
-        writeItem(b, (1UL << 32) | player.id, claws, 0, 16);
+        uint weapon = player.character.option.faction == 167 ? kit.exileWeapon : kit.dominionWeapon;
+        writeItem(b, (1UL << 32) | player.id, weapon, 0, 16);
     }
     foreach (item; bag) writeItem(b, item.guid, item.itemId, 1, item.slot, item.count);
     foreach (i; 0 .. 15)
@@ -146,7 +146,7 @@ private ubyte[] initialPlayerState(const WorldUnit player, const(BagItem)[] bag)
     b.put!64(0); // money trade limit
     b.put!32(player.character.totalXp); // cumulative XP at arrival
     b.put!32(0); // rest XP
-    b.put!32(stalker ? 0x100004 : 0); // Class.StartingItemProficiencies
+    b.put!32(kit !is null ? kit.proficiency : 0); // Class.StartingItemProficiencies
     b.put!64(0); // elder points
     b.put!3(0); // action set
     b.put!16(0); // augmentation bonus

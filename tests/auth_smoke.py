@@ -60,6 +60,20 @@ START_POSITION = (29.1286, -853.8716, -560.188)
 START_YAW = -2.751458
 
 
+# Exile/Dominion weapons, proficiency mask, resource stat/maximum/start, tier-one bases.
+KITS = {
+    1: (81346, 81352, 18, 3, 1000, 0, (18309, 37968, 38017)),
+    2: (81347, 81353, 66, 3, 100, 0, (26468, 25473, 25635)),
+    3: (81351, 81357, 262152, 3, 5, 0, (19102, 19019, 19022)),
+    4: (81348, 81354, 260, 3, 4, 4, (38201, 16322, 26543)),
+    5: (81349, 81355, 1048580, 5, 100, 100, (23148, 23161, 23173)),
+    7: (81350, 81356, 4104, 6, 100, 100, (27638, 20684, 20325)),
+}
+
+
+DEFAULT_TEMPLATES = [1, 467, 468, 469, 470, 471, 472, 479, 480, 484, 485, 486, 487]
+
+
 def float_bits(*values):
     return int.from_bytes(struct.pack(f"<{len(values)}f", *values), "little")
 
@@ -462,7 +476,7 @@ class AuthSmokeTest(unittest.TestCase):
                 opcode, roster = read_envelope(stream, 0x3dc, key)
                 self.assertEqual(opcode, 0x117)
                 self.assertGreater(struct.unpack_from("<Q", roster)[0], 116444736000000000)
-                self.assertEqual(self.parse_roster(roster), ([], [1], 2))
+                self.assertEqual(self.parse_roster(roster), ([], DEFAULT_TEMPLATES, 2))
                 peer.sendall(client_frame(0x7df, struct.pack("<I", 2), key))
                 self.assertEqual(stream.read(1), b"")
 
@@ -567,7 +581,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.stop()
         self.start()  # The roster uses the saved template even after a catalog change.
         with self.world_session() as session:
-            self.assertEqual(self.roster(session), ([expected], [1], 1))
+            self.assertEqual(self.roster(session), ([expected], DEFAULT_TEMPLATES, 1))
 
     def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=(), health=1000):
         char_id, name, sex, race, cls, faction, level, path, bones = record
@@ -580,25 +594,25 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual(entity(64 + 8 + 8 + 4 + 5), 0)  # no group or guilds
         self.assertEqual([entity(32) for _ in range(entity(6))], bones[:63])
         self.assertEqual(entity(3 + 8 + 14 + 8), 0)
-        self.assertEqual(entity(5), 3 if cls == 5 else 2)
+        self.assertEqual(entity(5), 3 if cls in KITS else 2)
         self.assertEqual((entity(5), entity(2), entity(32)), (0, 0, health))
         self.assertEqual((entity(5), entity(2), entity(32)), (10, 0, level))
-        if cls == 5:
-            self.assertEqual((entity(5), entity(2), entity(32)), (5, 1, float_bits(100)))
+        if cls in KITS:
+            self.assertEqual((entity(5), entity(2), entity(32)), (KITS[cls][3], 1, float_bits(KITS[cls][5])))
         self.assertEqual((entity(32), entity(5)), (sender_time, 2 + len(motion)))
         self.assertEqual((entity(5), entity(96), entity(1)), (2, float_bits(*position), 0))
         self.assertEqual((entity(5), entity(96), entity(1)), (14, float_bits(yaw, 0, 0), 0))
         for kind, value, width in motion:
             self.assertEqual((entity(5), entity(width)), (kind, value))
         self.assertEqual((entity(8), entity(8), entity(32), entity(32)),
-                         (2 if cls == 5 else 1, 7, float_bits(1000), float_bits(1000)))
-        if cls == 5:
-            self.assertEqual((entity(8), entity(32), entity(32)), (12, float_bits(100), float_bits(100)))
+                         (2 if cls in KITS else 1, 7, float_bits(1000), float_bits(1000)))
+        if cls in KITS:
+            self.assertEqual((entity(8), entity(32), entity(32)), (KITS[cls][3] + 7, float_bits(KITS[cls][4]), float_bits(KITS[cls][4])))
         self.assertEqual(entity(7 + 9 + 32), 0)
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
-    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False, xp=0):
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False, xp=0, bindings=None):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         if not transfer:
             client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
@@ -611,20 +625,39 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((unit_path(32), unit_path(3)), (unit, path))
         self.assertEqual((settings(42), settings(32)), (0, 100))
         self.assertEqual((control(32), control(1), control(32)), (unit, 1, unit))
-        self.assertEqual(state(32), int(cls == 5) + len(bag))
-        if cls == 5:
+        self.assertEqual(state(32), int(cls in KITS) + len(bag))
+        if cls in KITS:
             self.assertEqual((state(64), state(64), state(18), state(9), state(32), state(32)),
-                             ((1 << 32) | unit, 0, 81349 if faction == 167 else 81355, 0, 16, 1))
+                             ((1 << 32) | unit, 0, KITS[cls][0 if faction == 167 else 1], 0, 16, 1))
             self.assertEqual(state(32+64+32+64+32+32+8+96+2*67+18+3+4+6+32), 0)
             self.assertEqual(state(6), 0x31)
         for guid, item_id, slot, count in bag:
             self.assert_bag_item(state, guid, item_id, slot, count, 0x31)
         self.assertEqual((state(16 * 64), state(32), state(32)), (0, xp, 0))
-        self.assertEqual(state(32), 0x100004 if cls == 5 else 0)
+        self.assertEqual(state(32), KITS[cls][2] if cls in KITS else 0)
         self.assertEqual(state(2 * 32 + 3 + 16 + 32 + 14 + 16 + 32), 0)
         self.assertEqual((state(32), state(16), state(32)), (3, 0, 0xffffffff))
         self.assertEqual(state(2 * 32 + 6 + 512 * 16 + 32 + 1 + 2 * 32), 0)
         self.assertEqual((paths(3), paths(128), paths(4), paths(32)), (path, 0, 1 << path, 0))
+        if cls in KITS:
+            learned = KITS[cls][-1]
+            bound = list(learned if bindings is None else bindings)
+            for slot, base in enumerate(bound):
+                if base:
+                    op, body = client.receive()
+                    r = BitFields(body).read
+                    self.assertEqual((op, r(64), r(64), r(18), r(9), r(32)),
+                                     (0x111, (learned.index(base) << 48) | unit, 0, base, 4, slot))
+            op, body = client.receive()
+            r = BitFields(body).read
+            self.assertEqual((op, r(32)), (0x1a0, len(learned)))
+            for base in learned:
+                self.assertEqual((r(18), r(4), r(3)), (base, 1, 0))
+            op, body = client.receive()
+            r = BitFields(body).read
+            self.assertEqual((op, r(3), r(2), r(6), r(6)), (0x19d, 0, 1, 1, 8))
+            for slot, base in enumerate(bound + [0] * (8 - len(bound))):
+                self.assertEqual((r(4), r(9), r(32), r(32)), (4 if base else 0, 4 if base else 300, slot, base))
         return unit
 
     def assert_peer_appears(self, client, unit, record, position=START_POSITION, yaw=START_YAW,
@@ -1149,6 +1182,134 @@ class AuthSmokeTest(unittest.TestCase):
                 self.assert_chat_accepted(reconnected, 14, alpha[1], new_sid, realm="")
                 self.assert_chat_received(a, "Back online", scout, new_sid, channel=6)
 
+    def test_six_level_one_kits(self):
+        # Use the built-in build-16042 templates on both factions.
+        templates = {1: 467, 2: 479, 3: 469, 4: 484, 5: 471, 7: 486}
+        mysql((ROOT / "sql/local_training_target.sql").read_text(), self.database)
+        x, y, z = START_POSITION
+        mysql(f"UPDATE creature_spawn SET x={x-3*math.sin(START_YAW)},y={y},z={z-3*math.cos(START_YAW)},yaw={START_YAW} WHERE id=2;"
+              "UPDATE creature_template SET health=5000 WHERE id=75108", self.database)
+        self.stop()
+        self.start()
+        role_names = {1: "Warrior", 2: "Engineer", 3: "Esper", 4: "Medic", 5: "Stalker", 7: "Spellslinger"}
+        spells = {1: (32078,58524,58591), 2: (42276,41276,41438), 3: (32893,32809,32812),
+                  4: (58832,29874,42352), 5: (38765,38779,38791), 7: (43468,34718,34355)}
+        damage = {1: (8, 14, 5), 2: (12, 8, 10), 3: (18, 14, 9), 4: (5, 14, 9),
+                  5: (25, 35, 3), 7: (6, 13, 0)}
+        power_after = {(1, 0): 180, (2, 0): 15, (2, 1): 7, (3, 0): 1,
+                       (3, 1): 0, (4, 0): 3, (4, 1): 2, (5, 1): 65}
+
+        def ready(client):
+            self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
+            op, body = client.receive()
+            self.assertEqual(op, 0x262)
+            return struct.unpack_from("<I", body)[0]
+
+        def submit(client, bases):
+            bits = BitFields()
+            bits.write(12, 4)
+            for base in [*bases, *([0] * (12-len(bases)))]: bits.write(base, 32)
+            bits.write(0, 15)
+            client.send(0xb1, bits.bytes(), map_message=True)
+
+        for cls, name in role_names.items():
+            with self.subTest(role=name):
+                account = f"{name}@example.test"
+                self.create_account(account, PASSWORD)
+                bases = KITS[cls][-1]
+                bound = [bases[2], bases[0], bases[1]]
+                with self.world_session(account) as client:
+                    result, character = self.create(client, name + " Pilot", creation_id=templates[cls])
+                    self.assertEqual(result, 3)
+                    record, = self.roster(client)[0]
+                    self.assertEqual((record[0], record[4], record[6]), (character, cls, 1))
+                    self.assert_arrival(client, record)
+                    ready(client)
+                    submit(client, [KITS[1 if cls != 1 else 2][-1][0]])
+                    op, body = client.receive()
+                    r = BitFields(body).read
+                    self.assertEqual((op, r(3), r(2), r(6)), (0x19d, 0, 1, 3))
+                    submit(client, bound)
+                    self.assertEqual([client.receive()[0] for _ in range(8)],
+                                     [0xb2] + [0x148]*3 + [0x111]*3 + [0x19d])
+                with self.world_session(account) as client:
+                    me = self.assert_arrival(client, record, bindings=bound)
+                    target = ready(client)
+                    client.peer.settimeout(7)
+                    cc_id = None
+                    # Engineer gains 15 volatility and can afford one 8-point pulse.
+                    # Medic spends first, then rebuilds an actuator with Discharge.
+                    order = (1,0,2) if cls == 4 else (0,1,2)
+                    for index in order:
+                        slot = bound.index(bases[index])
+                        client.send(0x9a, struct.pack("<IHIB", index+1, slot, target, 1), map_message=True)
+                        hits, resources, starts, finished = [], [], [], False
+                        while not finished:
+                            op, body = client.receive()
+                            r = BitFields(body).read
+                            if op == 0x7ff:
+                                cast = r(32)
+                                starts.append(r(18))
+                                if cls == 7 and index == 1:
+                                    # Release the matching charged cast from its rebound slot.
+                                    client.send(0x4db, struct.pack("<HIB", slot, me, 0), map_message=True)
+                            elif op == 0x247:
+                                self.assertEqual(r(6), 3)
+                                hits.append(r(32))
+                            elif op == 0x935:
+                                self.assertEqual((r(32), r(5)), (me, KITS[cls][3]))
+                                resources.append(struct.unpack("<f", r(32).to_bytes(4, "little"))[0])
+                            elif op == 0x87f:
+                                self.assertEqual((r(32), r(5)), (target, 8 if cls in (1, 3) else 0))
+                                cc_id = r(32)
+                            elif op == 0x7fe:
+                                finished = True
+                            else:
+                                self.assertIn(op, (0x7fd, 0x7f4, 0x937, 0x804, 0x814, 0x816, 0x817))
+                        self.assertEqual(starts, [spells[cls][index]])
+                        if cls == 7 and index == 2:
+                            # Gate has no damage. It sends authoritative movement and persists it.
+                            seen = []
+                            while 0x636 not in seen:
+                                op, body = client.receive()
+                                if op == 0x87f:
+                                    r = BitFields(body).read
+                                    self.assertEqual((r(32), r(5)), (target, 0))
+                                    cc_id = r(32)
+                                seen.append(op)
+                            pos = mysql(f"SELECT x,z FROM character_locations WHERE character_id={character}", self.database)
+                            expected = (x-20*math.sin(START_YAW), z-20*math.cos(START_YAW))
+                            for actual, want in zip(map(float, pos.split()), expected):
+                                self.assertAlmostEqual(actual, want, places=2)
+                        else:
+                            expected_pulses = {(4,0):3, (5,2):4, (7,0):4}.get((cls,index), 1)
+                            self.assertEqual(hits, [damage[cls][index]] * expected_pulses)
+                        if (cls, index) in power_after:
+                            expected = power_after[cls, index]
+                            while expected not in resources:
+                                op, body = client.receive()
+                                if op == 0x935:
+                                    r = BitFields(body).read
+                                    self.assertEqual((r(32), r(5)), (me, KITS[cls][3]))
+                                    resources.append(struct.unpack("<f", r(32).to_bytes(4, "little"))[0])
+                                else:
+                                    self.assertEqual(op, 0x804)
+                        if index != order[-1]: time.sleep(1.35)
+
+                    while True:
+                        op, body = client.receive()
+                        if op == 0x87f:
+                            r = BitFields(body).read
+                            self.assertEqual((r(32), r(5)), (target, 8 if cls in (1, 3) else 0))
+                            cc_id = r(32)
+                        elif op == 0x880:
+                            r = BitFields(body).read
+                            self.assertEqual((r(32), r(5), r(32), r(32), r(1)),
+                                             (target, 8 if cls in (1, 3) else 0, cast, cc_id, 1))
+                            break
+                        else:
+                            self.assertIn(op, (0x804, 0x935, 0x937))
+
     def test_stalker_training_combat(self):
         seed = (ROOT / "sql/local_training_target.sql").read_text()
         mysql(seed, self.database)
@@ -1164,11 +1325,11 @@ class AuthSmokeTest(unittest.TestCase):
         def cast(client, counter, target, slot=0):
             client.send(0x9a, struct.pack("<IHIB", counter, slot, target, 1), map_message=True)
 
-        def rejected(client, counter, reason):
+        def rejected(client, counter, reason, spell=38765):
             opcode, body = client.receive()
             self.assertEqual(opcode, 0x7fc)
             bits = BitFields(body)
-            self.assertEqual((bits.read(32), bits.read(18), bits.read(9)), (counter, 38765, reason))
+            self.assertEqual((bits.read(32), bits.read(18), bits.read(9)), (counter, spell, reason))
 
         def dummy_create(client):
             opcode, body = client.receive()
@@ -1187,17 +1348,6 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(self.create(b, "Sector Scout")[0], 3)
             attacker, observer = self.roster(a)[0][0], self.roster(b)[0][0]
             aid = self.assert_arrival(a, attacker)
-            items = [a.receive() for _ in range(4)]
-            self.assertEqual([op for op, body in items], [0x111, 0x111, 0x1a0, 0x19d])
-            inv, impale, book, bar = [BitFields(body).read for op, body in items]
-            self.assertEqual((inv(64), inv(64), inv(18), inv(9), inv(32)), (aid, 0, 23148, 4, 0))
-            self.assertEqual((impale(64), impale(64), impale(18), impale(9), impale(32)),
-                             ((1 << 48) | aid, 0, 23161, 4, 1))
-            self.assertEqual((book(32), book(18), book(4), book(3), book(18), book(4), book(3)),
-                             (2, 23148, 1, 0, 23161, 1, 0))
-            self.assertEqual((bar(3), bar(2), bar(6), bar(6), bar(4), bar(9), bar(32), bar(32)),
-                             (0, 1, 1, 8, 4, 4, 0, 23148))
-            self.assertEqual((bar(4), bar(9), bar(32), bar(32)), (4, 4, 1, 23161))
             ready(a)
             target = dummy_create(a)
             bid = self.assert_arrival(b, observer)
@@ -1205,12 +1355,12 @@ class AuthSmokeTest(unittest.TestCase):
             self.assert_peer_appears(a, bid, observer)
             self.assert_peer_appears(b, aid, attacker)
             self.assertEqual(dummy_create(b), target)
-            cast(b, 1, target)
-            rejected(b, 1, 4)  # observer's class has no Shred
+            cast(b, 1, target, 4)
+            rejected(b, 1, 20, 0)  # empty Warrior slot
             cast(a, 2, bid)
             rejected(a, 2, 0x5b)
-            cast(a, 3, target, 2)
-            rejected(a, 3, 20)
+            cast(a, 3, target, 3)
+            rejected(a, 3, 20, 0)
 
             a.send(0x185, struct.pack("<I", target), map_message=True)
             a.send(0x185, bytes(4))
@@ -1293,16 +1443,7 @@ class AuthSmokeTest(unittest.TestCase):
                 self.assertEqual((read(4), read(9), read(32), read(32)), (4 if base else 0, 4 if base else 300, i, base))
 
         def enter(client, slots):
-            me = self.assert_arrival(client, record, position=pos, yaw=0)
-            for i, base in enumerate(slots):
-                if not base:
-                    continue
-                op, body = client.receive()
-                read = BitFields(body).read
-                self.assertEqual((op, read(64), read(64), read(18), read(9), read(32)),
-                                 (0x111, me if base == shred else (1 << 48) | me, 0, base, 4, i))
-            self.assertEqual(client.receive()[0], 0x1a0)
-            bar(client, slots)
+            me = self.assert_arrival(client, record, position=pos, yaw=0, bindings=slots)
             self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
             targets = []
             for _ in range(3):
@@ -1316,9 +1457,9 @@ class AuthSmokeTest(unittest.TestCase):
             mysql(f"UPDATE characters SET class=5 WHERE id={character};"
                   f"INSERT INTO character_locations VALUES ({character},3460,5966,0,0,0,0)", self.database)
             record, = self.roster(client, {character: (pos, 0, 5966)})[0]
-            me, _ = enter(client, [shred, impale])
+            me, _ = enter(client, [shred, impale, 23173])
             change(client, [impale, impale])
-            bar(client, [shred, impale], 0x0d)
+            bar(client, [shred, impale, 23173], 0x0d)
             def swap(before, after):
                 change(client, after)
                 self.assertEqual(client.receive(), (0xb2, bytes([1])))
@@ -1326,16 +1467,16 @@ class AuthSmokeTest(unittest.TestCase):
                     if base:
                         op, body = client.receive()
                         self.assertEqual((op, BitFields(body).read(64)),
-                                         (0x148, me if base == shred else (1 << 48) | me))
+                                         (0x148, (KITS[5][-1].index(base) << 48) | me))
                 for slot, base in enumerate(after):
                     if base:
                         op, body = client.receive()
                         r = BitFields(body).read
                         self.assertEqual((op, r(64), r(64), r(18), r(9), r(32)),
-                                         (0x111, me if base == shred else (1 << 48) | me, 0, base, 4, slot))
+                                         (0x111, (KITS[5][-1].index(base) << 48) | me, 0, base, 4, slot))
                 bar(client, after)
 
-            swap([shred, impale], [impale, shred])
+            swap([shred, impale, 23173], [impale, shred])
             swap([impale, shred], [shred, 0, impale])
         self.stop()
         self.start()
@@ -1402,7 +1543,6 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(self.create(b, "Sector Scout")[0], 3)
             attacker, observer = self.roster(a)[0][0], self.roster(b)[0][0]
             aid = self.assert_arrival(a, attacker)
-            self.assertEqual([a.receive()[0] for _ in range(4)], [0x111, 0x111, 0x1a0, 0x19d])
             ready(a)
             bot = spawn(a)
             a.send(0x635, struct.pack("<I", aid), map_message=True)
@@ -1525,7 +1665,6 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(self.create(b, "Sector Scout")[0], 3)
             attacker, observer = self.roster(a)[0][0], self.roster(b)[0][0]
             aid = self.assert_arrival(a, attacker)
-            self.assertEqual([a.receive()[0] for _ in range(4)], [0x111, 0x111, 0x1a0, 0x19d])
             ready = struct.pack("<H", 5966)
             self.assertEqual(a(0xf2, ready, map_message=True)[0], 0x61)
             bot, pos = bot_create(a, 150)
@@ -1673,8 +1812,6 @@ class AuthSmokeTest(unittest.TestCase):
             mysql(f"UPDATE characters SET class=5 WHERE id={char_id}", self.database)
             record = self.roster(a)[0][0]
             aid = self.assert_arrival(a, record)
-            for op in (0x111, 0x111, 0x1a0, 0x19d):
-                self.assertEqual(a.receive()[0], op)
             a.send(0x635, struct.pack("<I", aid), map_message=True)
             self.assertEqual(a(0xf2, struct.pack("<H", 5966), map_message=True)[0], 0x61)
             op, body = a.receive()
@@ -1750,9 +1887,6 @@ class AuthSmokeTest(unittest.TestCase):
 
         def enter(client, record, dead=False):
             unit = self.assert_arrival(client, record, position=arena, health=0 if dead else 1000)
-            if record[4] == 5:
-                for opcode in (0x111, 0x111, 0x1a0, 0x19d):
-                    packet(client, opcode)
             client.send(0x635, struct.pack("<I", unit), map_message=True)
             self.assertEqual(client(0xf2, zone, map_message=True), (0x61, b""))
             return unit
@@ -1968,7 +2102,6 @@ class AuthSmokeTest(unittest.TestCase):
 
         def arrival(client, record, transfer=False):
             unit = self.assert_arrival(client, record, position=pos, yaw=0, transfer=transfer)
-            self.assertEqual([client.receive()[0] for _ in range(4)], [0x111, 0x111, 0x1a0, 0x19d])
             client.send(0x635, struct.pack("<I", unit), map_message=True)
             self.assertEqual(client(0xf2, ready, map_message=True), (0x61, b""))
             return unit
@@ -2095,7 +2228,6 @@ class AuthSmokeTest(unittest.TestCase):
 
         def enter(client, record, state, progress=0, bag=(), tracked=True, xp=0):
             unit = self.assert_arrival(client, record, position=pos, yaw=0, bag=bag, xp=xp)
-            self.assertEqual([client.receive()[0] for _ in range(4)], [0x111, 0x111, 0x1a0, 0x19d])
             client.send(0x635, struct.pack("<I", unit), map_message=True)
             self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
             op, body = client.receive()
@@ -2291,7 +2423,6 @@ class AuthSmokeTest(unittest.TestCase):
 
         def enter(client, record, *, transfer=False, private=False, bag=()):
             unit = self.assert_arrival(client, record, position=position, yaw=1.5, bag=bag, transfer=transfer)
-            self.assertEqual([client.receive()[0] for _ in range(4)], [0x111, 0x111, 0x1a0, 0x19d])
             client.send(0x635, struct.pack("<I", unit), map_message=True)
             self.assertEqual(client(0xf2, ready, map_message=True), (0x61, b""))
             if private:
@@ -2528,7 +2659,7 @@ class AuthSmokeTest(unittest.TestCase):
     def test_persistent_characters(self):
         bones = [0x3f800000, 0xbe800000]
         with self.world_session() as exchange:
-            self.assertEqual(self.roster(exchange), ([], [1], 2))
+            self.assertEqual(self.roster(exchange), ([], DEFAULT_TEMPLATES, 2))
             self.assertEqual(self.create(exchange, "Pilot Nine", creation_id=1234), (1, 0))
             self.assertEqual(self.create(exchange, "Pilot Nine", path=4), (1, 0))
             self.assertEqual(self.create(exchange, "Pilot Nine", bones=[0x7fc00000]), (1, 0))
@@ -2538,13 +2669,13 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertGreater(char_id, 0)
             self.assertEqual(self.create(exchange, "pilot NÏNE"), (6, 0))
             expected = (char_id, "Pilot Nïne", 0, 1, 1, 166, 1, 2, bones)
-            self.assertEqual(self.roster(exchange), ([expected], [1], 1))
+            self.assertEqual(self.roster(exchange), ([expected], DEFAULT_TEMPLATES, 1))
             self.assertEqual(exchange(0x7dd, struct.pack("<Q", char_id + 1)), (0x162, bytes([2])))
 
         self.stop()
         self.start()
         with self.world_session() as exchange:
-            self.assertEqual(self.roster(exchange), ([expected], [1], 1))
+            self.assertEqual(self.roster(exchange), ([expected], DEFAULT_TEMPLATES, 1))
             opcode, realms = exchange(0x7a4)
             self.assertEqual(opcode, 0x761)
             summary = BitFields(realms[16 + len(wide(REALM_NAME)) + 29:])
@@ -2562,7 +2693,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.create_account("other@example.test", "other password")
         with self.world_session("other@example.test", "other password") as exchange:
             self.assertEqual(exchange(0x7dd, struct.pack("<Q", char_id)), (0x162, bytes([2])))
-            self.assertEqual(self.roster(exchange), ([], [1], 2))
+            self.assertEqual(self.roster(exchange), ([], DEFAULT_TEMPLATES, 2))
             self.assertEqual(self.create(exchange, "Pilot Nïne"), (6, 0))
 
 

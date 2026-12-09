@@ -10,7 +10,7 @@ import wildstar.world.character : Character, InstanceRoute, partyInstanceBit, Ch
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
 import wildstar.world.quest;
-import wildstar.world.combat : ActionSet, stalkerClass;
+import wildstar.world.combat : ActionSet;
 import wildstar.world.experience;
 import wildstar.protocol.experience;
 import wildstar.protocol.quest : questJournal, questState, objectiveUpdate;
@@ -52,7 +52,7 @@ final class RealmUser
         this.privateWorkers = privateWorkers;
         catalog = CreationCatalog.load(creationTable);
         stderr.writefln("Loaded %s character creation templates from %s", catalog.offered.length,
-            creationTable.length ? creationTable : "the development preset");
+            creationTable.length ? creationTable : "the built-in creation presets");
         this.database = database;
     }
 
@@ -389,7 +389,7 @@ private final class UserSession : UserEndpoint
         quests = characters.quests(character.option.faction);
         visit = slot.enter(Arrival(character, characters.inventory(characterId), user.realm.name,
             health, user.privateWorkers.length != 0, route.id, quests,
-            character.option.classId == stalkerClass ? characters.actionSet(characterId) : ActionSet.init), this);
+            characters.actionSet(characterId, character.option.classId)), this);
         if (visit !is null) instanceId = route.id;
     }
 

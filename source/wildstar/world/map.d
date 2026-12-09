@@ -51,13 +51,29 @@ struct MapRequest
 
 enum MapEvent { none, entered, logoutStarted, left, portal }
 
-enum PeerAction { appeared, moved, disappeared }
+enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved }
 private alias ObserveLife = void delegate(WorldUnit);
 private alias ObserveHit = void delegate(const ref CombatHit, bool showCast);
 private alias ObserveHealth = void delegate(uint, uint);
 private alias Observe = void delegate(PeerAction, WorldUnit, MovementBatch, bool);
 private alias Hear = void delegate(WorldUnit, ChatLine);
 private alias ObserveCreature = void delegate(const ref CreatureSpawn, PeerAction);
+
+private alias ReportKill = LevelChange[] delegate(CreatureKill);
+private struct Award
+{
+    ReportKill report;
+    CreatureKill kill;
+}
+
+private struct ActiveCast
+{
+    immutable(Ability)* ability;
+    CombatHit hit;
+    ulong started, due;
+    uint remaining, spent;
+    ReportKill report;
+}
 
 /// One visit to the map. Only the owning session's worker dispatches requests to this unit.
 final class WorldUnit
@@ -90,10 +106,14 @@ final class WorldUnit
     private ObserveHealth observeHealth;
     private void delegate(uint, uint) observeLevel;
     private MonoTime nextCast;
-    private uint power = maxSuitPower;
+    private uint power;
+    private ActiveCast casting;
+    private MonoTime[uint] cooldowns;
+    private uint rampageUses, actuatorStacks;
+    private MonoTime rampageUntil;
     private ulong nextPowerTick;
-    private void delegate(uint, uint) observePower;
-    int suitPower() const @safe { return cast(int)power; }
+    private void delegate(uint, uint, uint) observePower;
+    uint resource() const @safe { return power; }
     private uint selectedCreature;
     private bool[uint] visibleCreatures;
     private Hear hear;
@@ -111,6 +131,7 @@ final class WorldUnit
         this.id = id;
         this.character = character;
         currentLevel = character.level;
+        if (auto kit = kitFor(character.option.classId)) power = kit.initial;
         grantTicket = id;
         currentLocation = character.location;
         if (character.dead) currentHealth = 0;
@@ -242,13 +263,15 @@ final class WorldUnit
         {
             currentLocation = destination;
             currentHealth = maxHealth;
+            actuatorStacks = 0;
             ++grantTicket;
             hasMoved = false;
             lastTime = 0;
             observeLife(this);
-            if (power != maxSuitPower)
+            auto kit = kitFor(character.option.classId);
+            if (kit !is null && power != kit.initial)
             {
-                power = maxSuitPower;
+                power = kit.initial;
                 nextPowerTick = 0;
                 map.publishPower(this);
             }
@@ -263,6 +286,7 @@ final class LocalMap
     private uint lastUnit;
     private immutable uint unitLimit;
     private uint lastCast;
+    private uint lastEffect;
     private ulong simulationTime;
     private enum meleeReach = 2.5;
     private enum leashRadius = 20;
@@ -451,6 +475,8 @@ final class LocalMap
 
     void tick(ulong milliseconds)
     {
+        Award[] awards;
+        scope (success) reportAwards(awards);
         synchronized (this)
         {
             simulationTime = milliseconds;
@@ -462,6 +488,26 @@ final class LocalMap
                     unit.nextPowerTick = unit.power == maxSuitPower ? 0 : unit.nextPowerTick + 1000 * ticks;
                     publishPower(unit);
                 }
+            foreach (unit; units)
+            {
+                if (!unit.casting.ability) continue;
+                if (!unit.health || unit.phase != WorldUnit.Phase.spawned) cancelCast(unit);
+                else
+                {
+                    if (unit.casting.ability.mechanic == Mechanic.chargedShot)
+                    {
+                        auto held = milliseconds - unit.casting.started;
+                        uint stage = held >= 2400 ? 3 : held >= 1000 ? 2 : 1;
+                        if (stage > unit.casting.hit.chargeStage)
+                        {
+                            unit.casting.hit.chargeStage = stage;
+                            broadcast(unit, unit.casting.hit);
+                        }
+                    }
+                    while (unit.casting.ability && unit.casting.due <= milliseconds)
+                        resolvePulse(unit, awards);
+                }
+            }
             uint[] expired;
             foreach (id, ref drop; drops)
                 if (drop.expiresAt <= milliseconds) expired ~= id;
@@ -481,6 +527,11 @@ final class LocalMap
                         foreach (viewer; units)
                             if (creature.unitId in viewer.visibleCreatures)
                                 viewer.observeHealth(creature.unitId, creature.health);
+                    }
+                    if (creature.control.id)
+                    {
+                        if (creature.control.expiresAt > milliseconds) continue;
+                        removeControl(creature);
                     }
                     bool changed;
                     if (creature.opponentCharacter || creature.returningHome)
@@ -584,6 +635,7 @@ final class LocalMap
                     viewer.observeHealth(player.id, player.health);
             if (!player.health)
             {
+                if (player.casting.ability) cancelCast(player);
                 player.hasControl = false;
                 player.onPlatform = false;
                 player.motion[] = MovementCommand.init;
@@ -640,7 +692,7 @@ final class LocalMap
     {
         foreach (viewer; units)
             if (viewer.observePower !is null && (viewer is player || player.id in viewer.viewers))
-                viewer.observePower(player.id, player.power);
+                viewer.observePower(player.id, kitFor(player.character.option.classId).resourceStat, player.power);
     }
 
     private static double forwardTo(CharacterLocation origin, CharacterLocation target)
@@ -649,7 +701,7 @@ final class LocalMap
             cos(origin.yaw) * (target.position[2] - origin.position[2]);
     }
 
-    private CastResult checkTarget(WorldUnit caster, const ref CreatureSpawn target, bool impale)
+    private CastResult checkTarget(WorldUnit caster, const ref CreatureSpawn target, const ref Ability ability)
     {
         if (target.unitId !in caster.visibleCreatures) return CastResult.noTarget;
         if (target.life != CreatureSpawn.Life.alive) return CastResult.targetDead;
@@ -658,20 +710,37 @@ final class LocalMap
         if (target.meleeDamage && (caster.location.zone != target.home.zone ||
             distanceSquared(caster.location, target.home) > leashRadius * leashRadius))
             return CastResult.tooFar;
-        auto range = impale ? 7.0 : shredRange;
+        auto range = ability.aim.range;
         if (distanceSquared(caster.location, target.location) > range * range) return CastResult.tooFar;
         auto forward = forwardTo(caster.location, target.location);
         auto dx = target.location.position[0] - caster.location.position[0];
         auto dz = target.location.position[2] - caster.location.position[2];
-        if (forward < (impale ? sqrt(dx*dx + dz*dz) * cos(35.0 * PI / 180) : 0))
+        auto side = abs(cos(caster.location.yaw)*dx - sin(caster.location.yaw)*dz);
+        auto width = ability.mechanic == Mechanic.gammaBeams ? 2.1 : ability.aim.beamWidth;
+        if (forward < 0 || (side > width && (ability.aim.arc == 0 ||
+            (ability.aim.arc < 180 && forward < sqrt(dx*dx + dz*dz) * cos(ability.aim.arc * PI / 360)))))
             return CastResult.facing;
         return CastResult.ok;
+    }
+
+    private void publishControl(ref CreatureSpawn npc, PeerAction action)
+    {
+        foreach (viewer; units)
+            if (npc.unitId in viewer.visibleCreatures) viewer.observeCreature(npc, action);
+    }
+
+    private void removeControl(ref CreatureSpawn npc)
+    {
+        if (!npc.control.id) return;
+        publishControl(npc, PeerAction.controlRemoved);
+        npc.control = ControlEffect.init;
     }
 
     private CreatureKill defeated(ref CreatureSpawn target)
     {
         import std.uuid : randomUUID;
         bool wasWalking = target.walking;
+        removeControl(target);
         target.die(simulationTime);
         if (wasWalking) refreshCreatureVisibility(target, true);
         CreatureKill kill;
@@ -691,95 +760,325 @@ final class LocalMap
     {
         synchronized (this)
         {
-            if (player.phase != WorldUnit.Phase.spawned || player.character.option.classId != stalkerClass) return 0x17;
+            if (player.phase != WorldUnit.Phase.spawned || kitFor(player.character.option.classId) is null) return 0x17;
             if (!player.health) return 0x1b;
-            if (MonoTime.currTime < player.nextCast) return 0x1e;
+            if (player.casting.ability || MonoTime.currTime < player.nextCast) return 0x1e;
             foreach (ref c; creaturesByWorld.get(player.location.world, null))
                 if (c.opponentCharacter == player.character.id) return 0x1e;
             return 1;
         }
     }
 
-    CastResult castAbility(WorldUnit caster, CastRequest request, uint base, LevelChange[] delegate(CreatureKill) report = null)
+    private CreatureSpawn*[] targetsFor(WorldUnit caster, const ref Ability ability, uint preferred, out CastResult miss)
     {
-        CreatureKill[] kills;
-        scope (success) if (report !is null)
-            foreach (kill; kills) applyLevels(report(kill));
+        CreatureSpawn*[] targets;
+        miss = CastResult.noTarget;
+        foreach (ref npc; creaturesByWorld.get(caster.location.world, null))
+        {
+            if (ability.mechanic == Mechanic.selectedMelee && npc.unitId != preferred) continue;
+            auto result = checkTarget(caster, npc, ability);
+            if (result == CastResult.ok) targets ~= &npc;
+            else if (npc.unitId == preferred) miss = result;
+        }
+        import std.algorithm : sort;
+        targets.sort!((a,b) => a.unitId != b.unitId && (a.unitId == preferred ||
+            (b.unitId != preferred && distanceSquared(caster.location, a.location) <
+                distanceSquared(caster.location, b.location))));
+        if (ability.mechanic != Mechanic.gammaBeams)
+            targets = targets[0 .. min(targets.length, ability.aim.limit)];
+        return targets;
+    }
+
+    private void broadcast(WorldUnit caster, CombatHit hit)
+    {
+        foreach (viewer; units)
+        {
+            bool seesCaster = viewer is caster || caster.id in viewer.viewers;
+            auto seen = hit;
+            seen.impacts = null;
+            foreach (impact; hit.impacts)
+                if (impact.target in viewer.visibleCreatures) seen.impacts ~= impact;
+            if (!seesCaster && !seen.impacts.length) continue;
+            if (seen.primary != caster.id && seen.primary !in viewer.visibleCreatures)
+            {
+                seen.primary = 0;
+                seen.destination = seen.origin;
+            }
+            viewer.observeHit(seen, seesCaster);
+        }
+    }
+
+    private void reportAwards(Award[] awards)
+    {
+        foreach (award; awards)
+        {
+            // A disconnected visit must not terminate the shared World clock.
+            try { applyLevels(award.report(award.kill)); }
+            catch (Exception e)
+            {
+                import std.stdio : stderr;
+                stderr.writefln("Kill credit for unit %s failed: %s", award.kill.unitId, e.msg);
+            }
+        }
+    }
+
+    CastResult castAbility(WorldUnit caster, CastRequest request, uint base, ReportKill report = null, WorldUnit.ReportLocation saveBlink = null)
+    {
+        Award[] awards;
+        scope (success) reportAwards(awards);
         synchronized (this)
         {
-            if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned ||
-                caster.character.option.classId != stalkerClass) return CastResult.unknown;
+            if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned) return CastResult.unknown;
             if (!caster.health) return CastResult.casterDead;
-            if (base != shredBase && base != impaleBase) return CastResult.invalidSlot;
-            bool impale = base == impaleBase;
-            if (!request.target || request.target == caster.id) request.target = caster.selectedCreature;
-
-            // Prefer a selected foe in the cone, then the closest remaining foes.
-            CreatureSpawn*[] targets;
-            CastResult miss = CastResult.noTarget;
-            foreach (ref target; creaturesByWorld.get(caster.location.world, null))
-            {
-                if (!impale && target.unitId != request.target) continue;
-                auto result = checkTarget(caster, target, impale);
-                if (result == CastResult.ok) targets ~= &target;
-                else if (target.unitId == request.target) miss = result;
-            }
-            if (!targets.length) return miss;
-            if (targets.length > 1)
-            {
-                import std.algorithm : sort;
-                targets.sort!((a,b) => a.unitId != b.unitId && (a.unitId == request.target ||
-                    (b.unitId != request.target && distanceSquared(caster.location, a.location) <
-                        distanceSquared(caster.location, b.location))));
-                targets = targets[0 .. min(targets.length, 2)];
-            }
+            auto ability = abilityFor(caster.character.option.classId, base);
+            if (!ability) return CastResult.invalidSlot;
             auto now = MonoTime.currTime;
-            if (now < caster.nextCast) return CastResult.cooldown;
-            if (impale && caster.power < impaleCost) return CastResult.lowSuitPower;
-            uint cooldown = impale ? 500 : shredCooldownMs;
-            caster.nextCast = now + cooldown.msecs;
-            if (impale)
+            if (!request.target || request.target == caster.id) request.target = caster.selectedCreature;
+            CastResult miss;
+            auto targets = targetsFor(caster, *ability, request.target, miss);
+            if (!targets.length && ability.mechanic != Mechanic.blink) return miss;
+            bool combo = ability.mechanic == Mechanic.rampage && caster.rampageUses && now < caster.rampageUntil;
+            if (caster.casting.ability || now < caster.nextCast ||
+                (!combo && now < caster.cooldowns.get(base, MonoTime.init)))
+                return CastResult.cooldown;
+            uint cost = ability.powerChange < 0 ? -ability.powerChange : 0;
+            if (caster.power < cost) return caster.character.option.classId == stalkerClass ?
+                CastResult.lowSuitPower : CastResult.lowClassPower;
+            if (ability.mechanic == Mechanic.psiFinisher) cost = caster.power;
+
+            if (ability.mechanic == Mechanic.blink && saveBlink !is null)
+                saveBlink(blinkDestination(caster.location));
+            uint cooldown = ability.time.cooldownMs;
+            if (cooldown) caster.cooldowns[base] = now + cooldown.msecs;
+            if (ability.mechanic == Mechanic.rampage)
             {
-                caster.power -= impaleCost;
-                if (!caster.nextPowerTick) caster.nextPowerTick = simulationTime + 1000;
+                if (now >= caster.rampageUntil) caster.rampageUses = 0;
+                caster.rampageUntil = now + 4.seconds;
+                if (++caster.rampageUses < 4) cooldown = 0;
+                else caster.rampageUses = 0;
             }
+            caster.nextCast = now + ability.time.globalMs.msecs;
             if (++lastCast == 0) ++lastCast;
-            auto hit = CombatHit(lastCast, caster.id, impale ? impaleSpell : shredSpell, cooldown,
-                caster.location, null, request);
-            foreach (target; targets)
+            CombatHit hit;
+            hit.id = lastCast;
+            hit.caster = caster.id;
+            hit.spell = ability.spell;
+            hit.cooldown = cooldown ? cooldown : ability.time.globalMs;
+            hit.origin = caster.location;
+            hit.request = request;
+            hit.primary = targets.length ? targets[0].unitId : caster.id;
+            hit.destination = targets.length ? targets[0].location : hit.origin;
+            hit.telegraph = ability.aim.telegraph;
+            hit.school = ability.school;
+            hit.begin = true;
+            auto delay = ability.mechanic == Mechanic.chargedShot ? 8200 : ability.time.delayMs;
+            if (ability.mechanic == Mechanic.chargedShot) hit.chargeStage = 1;
+            caster.casting = ActiveCast(ability, hit, simulationTime, simulationTime + delay, ability.time.pulses, cost, report);
+            if (delay)
             {
-                uint raw = shredDamage;
-                if (impale)
+                broadcast(caster, hit);
+                caster.casting.hit.begin = false;
+            }
+            else resolvePulse(caster, awards);
+            return CastResult.ok;
+        }
+    }
+
+    private void cancelCast(WorldUnit caster)
+    {
+        auto hit = caster.casting.hit;
+        hit.begin = hit.resolve = false;
+        hit.finish = true;
+        hit.cooldown = 0;
+        caster.casting = ActiveCast.init;
+        broadcast(caster, hit);
+    }
+
+    void stopCast(WorldUnit caster, uint id, bool cancelled)
+    {
+        Award[] awards;
+        scope (success) reportAwards(awards);
+        synchronized (this)
+        {
+            if (!caster.casting.ability || caster.casting.hit.id != id) return;
+            if (!cancelled && caster.casting.ability.mechanic == Mechanic.chargedShot && caster.health)
+                resolvePulse(caster, awards);
+            else cancelCast(caster);
+        }
+    }
+
+    void releaseCharge(WorldUnit caster, uint base)
+    {
+        uint id;
+        synchronized (this)
+        {
+            if (!caster.casting.ability || caster.casting.ability.base != base ||
+                caster.casting.ability.mechanic != Mechanic.chargedShot) return;
+            id = caster.casting.hit.id;
+        }
+        stopCast(caster, id, false);
+    }
+
+    private static CharacterLocation blinkDestination(CharacterLocation origin)
+    {
+        origin.position[0] -= 20 * sin(origin.yaw);
+        origin.position[2] -= 20 * cos(origin.yaw);
+        return origin;
+    }
+
+    private uint damageFor(WorldUnit caster, const ref CreatureSpawn target, const ref ActiveCast active,
+        ref uint[3] beamTargets)
+    {
+        auto ability = active.ability;
+        auto dx = target.location.position[0] - caster.location.position[0];
+        auto dz = target.location.position[2] - caster.location.position[2];
+        auto lateral = dx*cos(caster.location.yaw) - dz*sin(caster.location.yaw);
+        double damage = ability.damagePerLevel;
+        final switch (ability.mechanic)
+        {
+            case Mechanic.rearBonus:
+                if (forwardTo(target.location, caster.location) < 0) damage = 34.573;
+                break;
+            case Mechanic.psiFinisher:
+                immutable double[5] values = [13.85, 27.69, 41.54, 55.39, 69.23];
+                damage = values[active.spent - 1];
+                break;
+            case Mechanic.chargedShot:
+                auto elapsed = simulationTime - active.started;
+                damage = elapsed >= 2400 ? 59.78 : elapsed >= 1000 ? 29.90 : 12.95;
+                break;
+            case Mechanic.generatorBeam:
+                damage = abs(lateral) <= 2.5 ? 11.07 : abs(lateral) <= 4 ? 9.18 : 7.42;
+                break;
+            case Mechanic.gammaBeams:
+                uint beams;
+                foreach (i, ref count; beamTargets)
+                    if (count < ability.aim.limit && abs(lateral - (cast(int)i-1)*1.2) <= 0.9)
+                    {
+                        ++count;
+                        ++beams;
+                    }
+                if (!beams) return 0;
+                damage *= beams;
+                break;
+            case Mechanic.selectedMelee: return shredDamage;
+            case Mechanic.actuatorStacks:
+            case Mechanic.spendPerPulse:
+            case Mechanic.blink:
+            case Mechanic.rampage:
+            case Mechanic.ordinary: break;
+        }
+        return cast(uint)ceil(caster.level * damage);
+    }
+
+    private void resolvePulse(WorldUnit caster, ref Award[] awards)
+    {
+        auto active = caster.casting;
+        auto ability = active.ability;
+        auto kit = kitFor(caster.character.option.classId);
+        auto hit = active.hit;
+        hit.origin = caster.location;
+        hit.resolve = true;
+        hit.time = simulationTime;
+        CastResult miss;
+        auto targets = targetsFor(caster, *ability, hit.request.target, miss);
+        if (ability.mechanic == Mechanic.chargedShot)
+        {
+            auto held = simulationTime - active.started;
+            hit.cooldown = held >= 2400 ? 10000 : held >= 1000 ? 4000 : 0;
+            caster.cooldowns[ability.base] = MonoTime.currTime + hit.cooldown.msecs;
+            hit.chargeStage = 0;
+        }
+        bool first = active.remaining == ability.time.pulses;
+        bool last = active.remaining == 1;
+        // Electrocute consumes volatility on each successful pulse.
+        uint cost = first || ability.mechanic == Mechanic.spendPerPulse ? active.spent : 0;
+        if (caster.power < cost)
+        {
+            cancelCast(caster);
+            return;
+        }
+        auto before = caster.power;
+        uint[3] beamTargets;
+        foreach (target; targets)
+        {
+            uint raw = damageFor(caster, *target, active, beamTargets);
+            if (!raw && ability.mechanic != Mechanic.blink) continue;
+            auto dealt = min(target.meleeDamage ? target.health : target.health - 1, raw);
+            target.health -= dealt;
+            hit.impacts ~= Impact(target.unitId, dealt, target.health, target.location);
+            if (!target.health)
+            {
+                auto kill = defeated(*target);
+                if (active.report !is null) awards ~= Award(active.report, kill);
+            }
+            else
+            {
+                if (ability.disableMs && first)
                 {
-                    // The realm currently supplies zero assault power. Use the per-level
-                    // terms of effects 86304 and 86308 (front and rear) before mitigation.
-                    bool behind = forwardTo(target.location, caster.location) < 0;
-                    raw = cast(uint)ceil(caster.level * (behind ? 34.573 : 31.43));
+                    if (target.walking)
+                    {
+                        target.sampleWalk(simulationTime);
+                        target.walkEnd = 0;
+                        refreshCreatureVisibility(*target, true);
+                    }
+                    if (simulationTime + ability.disableMs >= target.control.expiresAt)
+                    {
+                        removeControl(*target);
+                        if (++lastEffect == 0) ++lastEffect;
+                        target.control = ControlEffect(hit.id, lastEffect, ability.controlEffect,
+                            ability.controlState, simulationTime + ability.disableMs);
+                        hit.impacts[$-1].control = target.control;
+                    }
                 }
-                auto damage = min(target.meleeDamage ? target.health : target.health - 1, raw);
-                target.health -= damage;
-                hit.impacts ~= Impact(target.unitId, damage, target.health, target.location);
-                if (!target.health) kills ~= defeated(*target);
-                else if (target.meleeDamage && !target.opponentCharacter)
+                if (target.meleeDamage && !target.opponentCharacter)
                 {
                     target.opponentCharacter = caster.character.id;
                     target.nextSwing = simulationTime + swingInterval;
                 }
-                else if (target.trainingTarget) target.recoverAt = now + 5.seconds;
+                else if (target.trainingTarget) target.recoverAt = MonoTime.currTime + 5.seconds;
             }
-            foreach (viewer; units)
+        }
+        if (hit.impacts.length)
+        {
+            hit.primary = hit.impacts[0].target;
+            hit.destination = hit.impacts[0].destination;
+            caster.power -= cost;
+            bool gain = ability.powerChange > 0 && last;
+            if (ability.mechanic == Mechanic.actuatorStacks)
             {
-                auto seen = hit;
-                seen.impacts = null;
-                foreach (impact; hit.impacts)
-                    if (impact.target in viewer.visibleCreatures) seen.impacts ~= impact;
-                if (seen.impacts.length)
-                    viewer.observeHit(seen, viewer is caster || (caster.id in viewer.viewers) !is null);
+                caster.actuatorStacks = (caster.actuatorStacks + 1) % 3;
+                gain = caster.actuatorStacks == 0;
             }
-            if (impale) publishPower(caster);
-            foreach (target; targets)
-                if (!target.health && target.loot.itemId) dropLoot(caster, *target);
-            return CastResult.ok;
+            if (gain) caster.power = min(kit.maximum, caster.power + cast(uint)ability.powerChange);
+            if (cost && kit.classId == stalkerClass && !caster.nextPowerTick)
+                caster.nextPowerTick = simulationTime + 1000;
+        }
+        hit.finish = last;
+        broadcast(caster, hit);
+        foreach (target; targets)
+            if (first && target.control.castId == hit.id) publishControl(*target, PeerAction.controlApplied);
+        if (caster.power != before) publishPower(caster);
+        foreach (target; targets)
+            if (!target.health && target.loot.itemId) dropLoot(caster, *target);
+        if (ability.mechanic == Mechanic.blink)
+        {
+            caster.currentLocation = blinkDestination(hit.origin);
+            ++caster.grantTicket;
+            caster.hasControl = caster.hasMoved = false;
+            caster.lastTime = 0;
+            caster.motion = typeof(caster.motion).init;
+            caster.observe(PeerAction.relocated, caster, MovementBatch.init, true);
+            foreach (viewer; units)
+                if (caster.id in viewer.viewers) viewer.observe(PeerAction.relocated, caster, MovementBatch.init, true);
+            updateVisibility(caster, MovementBatch.init);
+        }
+        if (last) caster.casting = ActiveCast.init;
+        else
+        {
+            caster.casting.hit.begin = false;
+            --caster.casting.remaining;
+            caster.casting.due += ability.time.intervalMs;
         }
     }
 
@@ -801,7 +1100,7 @@ final class LocalMap
     void show(WorldUnit unit, Observe observe, Hear hear, ObserveCreature observeCreature,
         ObserveHit observeHit, ObserveHealth observeHealth, ObserveLife observeLife,
         void delegate(const ref GroundLoot, LootEvent) observeLoot = null, bool delegate() saveDeath = null,
-        void delegate(uint, uint) observeLevel = null, void delegate(uint, uint) observePower = null)
+        void delegate(uint, uint) observeLevel = null, void delegate(uint, uint, uint) observePower = null)
     {
         synchronized (this)
         {
@@ -871,6 +1170,7 @@ final class LocalMap
                     other.observe(PeerAction.disappeared, unit, MovementBatch.init, false);
                 }
             }
+            if (unit.casting.ability) cancelCast(unit);
             unit.observe = null;
             unit.observeLife = null;
             unit.observeLoot = null;
@@ -1079,4 +1379,64 @@ unittest
     assert(map.castAbility(player, request, impaleBase) == CastResult.ok && player.power == 0);
     map.tick(100000);
     assert(player.power == maxSuitPower);
+}
+
+unittest
+{
+    CreatureSpawn dummy;
+    dummy.home = dummy.location = CharacterLocation(3460, [0f, 0f, -3f], 0);
+    dummy.maxHealth = dummy.health = 500;
+    dummy.trainingTarget = true;
+    auto map = new LocalMap([dummy]);
+    Character c;
+    c.id = 1;
+    c.option.classId = 3; // Esper
+    c.location = CharacterLocation(3460, [0f, 0f, 0f], 0);
+    uint damage;
+    void ready(WorldUnit player)
+    {
+        player.update(MapRequest(MapAction.ready), (loc) {});
+        map.show(player, (action, other, movement, reset) {}, (speaker, line) {},
+            (ref const CreatureSpawn npc, PeerAction action) {}, (hit, showCast) {
+                foreach (impact; hit.impacts) damage += impact.damage;
+            }, (id, hp) {}, (unit) {});
+    }
+
+    auto player = map.enter(c);
+    ready(player);
+    CastRequest request;
+    assert(map.castAbility(player, request, 19019) == CastResult.lowClassPower);
+    assert(map.castAbility(player, request, 19102) == CastResult.ok);
+    map.tick(1000);
+    assert(damage == 0 && !player.power);
+    map.stopCast(player, player.casting.hit.id, true);
+    map.tick(1250);
+    assert(damage == 0 && !player.power);
+    player.nextCast = MonoTime.init;
+    assert(map.castAbility(player, request, 19102) == CastResult.ok);
+    player.currentLocation.position[2] = -50; // left the telegraph before impact
+    map.tick(2500);
+    assert(damage == 0 && !player.power);
+    player.currentLocation = c.location;
+    player.nextCast = MonoTime.init;
+    player.power = 5;
+    assert(map.castAbility(player, request, 19019) == CastResult.ok);
+    assert(damage == 70 && !player.power);
+    map.leave(player);
+
+    c.option.classId = 7; // Spellslinger
+    player = map.enter(c);
+    ready(player);
+    assert(map.castAbility(player, request, 20684) == CastResult.ok);
+    map.tick(4900);
+    assert(damage == 70 && player.casting.hit.chargeStage == 3);
+    map.releaseCharge(player, 20684);
+    assert(damage == 130 && !player.casting.ability);
+    player.nextCast = MonoTime.init;
+    assert(map.castAbility(player, request, 20684) == CastResult.cooldown);
+    assert(map.castAbility(player, request, 27638) == CastResult.ok);
+    assert(damage == 136);
+    map.leave(player);
+    map.tick(7000);
+    assert(damage == 136); // no queued channel pulses from an old visit
 }

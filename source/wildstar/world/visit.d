@@ -47,8 +47,8 @@ final class SimulationVisit : WorldVisit
         visit.realmName = arrival.realmName;
         visit.portalEnabled = arrival.portalEnabled;
         foreach (frame; arrivalPackets(unit, LocalRealm.id, arrival.bag)) host.send(frame);
-        if (unit.character.option.classId == stalkerClass)
-            foreach (frame; starterActionBar(unit.id, visit.actionSet)) host.send(frame);
+        if (kitFor(unit.character.option.classId) !is null)
+            foreach (frame; starterActionBar(unit.id, unit.character.option.classId, visit.actionSet)) host.send(frame);
         return visit;
     }
 
@@ -76,6 +76,12 @@ final class SimulationVisit : WorldVisit
     {
         final switch (action)
         {
+            case PeerAction.controlApplied: case PeerAction.controlRemoved: assert(false);
+            case PeerAction.relocated:
+                if (other is unit) host.send(endMovementControl());
+                host.send(playerPose(other));
+                if (other is unit) host.send(movementGrant(other));
+                break;
             case PeerAction.appeared:
                 host.send(playerUnitCreate(other, LocalRealm.id));
                 host.send(unitPathType(other));
@@ -141,16 +147,24 @@ final class SimulationVisit : WorldVisit
         }
         else if (inner.opcode == castAtUnit || inner.opcode == castButton)
             handleCast(inner);
+        else if (inner.opcode == 0x801)
+        {
+            enforce(inner.body.length == 6, "Invalid stop cast");
+            auto r = BitReader(inner.body);
+            auto castId = r.get!32();
+            r.skip(9);
+            world.stopCast(unit, castId, r.get!1() != 0);
+        }
         else if (inner.opcode == actionSetRequest)
         {
             ActionSet proposed;
-            auto result = readActionSet(inner, unit.level, proposed);
+            auto result = readActionSet(inner, unit.character.option.classId, unit.level, proposed);
             if (result == 1) result = world.actionSetStatus(unit);
             if (result == 1)
             {
                 host.saveActionSet(proposed);
                 host.send(encodeFrame(0xb2, [ubyte(1)]));
-                foreach (frame; abilityItems(unit.id, actionSet, proposed)) host.send(frame);
+                foreach (frame; abilityItems(unit.id, unit.character.option.classId, actionSet, proposed)) host.send(frame);
                 actionSet = proposed;
             }
             host.send(actionBar(actionSet, result));
@@ -199,7 +213,7 @@ final class SimulationVisit : WorldVisit
                 world.show(unit, &observe, &hear, &observeCreature, &observeHit, &observeHealth,
                     &observeLife, &observeLoot, &host.saveDeath,
                     (id, level) => host.send(levelChanged(id, level)),
-                    (id, power) => host.send(suitPowerChanged(id, power)));
+                    (id, stat, power) => host.send(resourceChanged(id, stat, power)));
             }
             else if (event == MapEvent.logoutStarted)
                 host.send(logoutCountdown());
@@ -264,29 +278,39 @@ final class SimulationVisit : WorldVisit
     private void handleCast(Packet packet)
     {
         auto request = readCast(packet);
-        if (request.released) return;
+
         auto base = request.slot < actionSet.slots.length ? actionSet.slots[request.slot] : 0;
-        auto result = world.castAbility(unit, request, base, &host.reportKill);
+        if (request.released)
+        {
+            world.releaseCharge(unit, base);
+            return;
+        }
+        auto result = world.castAbility(unit, request, base, &host.reportKill, &host.saveLocation);
         debug (CombatTrace) stderr.writefln("Cast unit=%s opcode=%04x slot=%s target=%s result=%s",
             unit.id, packet.opcode, request.slot, request.target, result);
         if (result != CastResult.ok)
-            host.send(castFailed(request.clientId, result, base == impaleBase ? impaleSpell : shredSpell));
+        {
+            auto ability = abilityFor(unit.character.option.classId, base);
+            host.send(castFailed(request.clientId, result, ability is null ? 0 : ability.spell));
+        }
     }
 
     private void observeHit(const ref CombatHit hit, bool showCast)
     {
         if (showCast)
         {
-            if (unit.id == hit.caster && hit.request.hasClientId)
+            if (hit.begin && unit.id == hit.caster && hit.request.hasClientId)
                 host.send(castConfirmed(hit));
             foreach (frame; abilityHit(hit)) host.send(frame);
+            if (unit.id == hit.caster && hit.spell == 34718)
+                foreach (frame; chargeThreshold(hit)) host.send(frame);
         }
         foreach (impact; hit.impacts)
         {
             if (!showCast) observeHealth(impact.target, impact.health);
             if (!impact.health) host.send(unitDeathState(impact.target));
         }
-        if (unit.id == hit.caster) host.send(abilityCooldown(hit.spell, hit.cooldown));
+        if (hit.finish && hit.cooldown && unit.id == hit.caster) host.send(abilityCooldown(hit.spell, hit.cooldown));
     }
 
     private void observeHealth(uint id, uint health)
@@ -298,8 +322,14 @@ final class SimulationVisit : WorldVisit
     {
         final switch (action)
         {
+            case PeerAction.controlApplied:
+            case PeerAction.controlRemoved:
+                host.send(creatureControl(creature.unitId, creature.control, action == PeerAction.controlApplied));
+                break;
+            case PeerAction.relocated: assert(false);
             case PeerAction.appeared:
                 host.send(creatureUnitCreate(creature));
+                if (creature.control.id) host.send(creatureControl(creature.unitId, creature.control, true));
                 if (creature.life == CreatureSpawn.Life.corpse)
                     host.send(unitDeathState(creature.unitId));
                 else if (creature.walking) host.send(creatureMovement(creature));

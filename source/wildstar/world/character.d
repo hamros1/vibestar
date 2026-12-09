@@ -94,7 +94,17 @@ struct CreationCatalog
     {
         CreationCatalog catalog;
         if (!tablePath.length)
-            catalog.add(CreationOption(1, 1, 0, 1, 166)); // local development preset
+        {
+            catalog.add(CreationOption(1, 1, 0, 1, 166)); // original headless client preset
+            // Free human male templates from build 16042, one per class and faction.
+            foreach (i, classId; [1u, 2, 3, 4, 5, 7])
+            {
+                immutable uint[6] exile = [467, 468, 469, 470, 471, 472];
+                immutable uint[6] dominion = [487, 479, 485, 484, 480, 486];
+                catalog.add(CreationOption(exile[i], 1, 0, classId, 167));
+                catalog.add(CreationOption(dominion[i], 1, 0, classId, 166));
+            }
+        }
         else
             catalog.readTable(cast(ubyte[])read(tablePath));
         enforce(catalog.options.length && catalog.options.length <= 4096,

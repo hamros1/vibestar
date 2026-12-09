@@ -99,7 +99,7 @@ Each login has two character slots on the local realm. Create a character with a
 
 Character ownership stays keyed by the normalized login name, including for imported rosters. STS and realm tickets identify each authenticated player by their MySQL account ID.
 
-For a build-16042 client, extract `DB/CharacterCreation.tbl` from the client’s `Patch/ClientData` archive and pass `--creation-table /path/to/CharacterCreation.tbl` on the User listener. The final English client supplies 64 free level-one templates. User logs the number it loaded. A count of one with “the development preset” means User is using ID 1 for headless testing, which causes the retail client’s choices to fail at creation. The roster retains the race, sex, class and faction resolved at creation even if the table changes later.
+For a build-16042 client, extract `DB/CharacterCreation.tbl` from the client’s `Patch/ClientData` archive and pass `--creation-table /path/to/CharacterCreation.tbl` on the User listener. The final English client supplies 64 free level-one templates. User logs the number it loaded. Without the table, User offers build-16042 human male templates for all six classes on both factions, plus ID 1 for older headless clients. The roster retains the race, sex, class and faction resolved at creation even if the table changes later.
 
 Select a character by its permanent roster ID. The server checks its owner and realm, reserves it for the session, and spawns it at its last saved location. Characters without a saved location start at the novice spawn in world 3460. A missing, foreign, or already active character returns a selection failure and leaves the roster available. Logging out returns the player to the roster on the same connection. Disconnecting releases the character even during loading.
 
@@ -127,11 +127,28 @@ The fixture places one level-one Rowsdower at `(149.397, -881.608, -417.391)` in
 
 The fixture enables wandering with a five-unit radius in `creature_spawn_wander`. World chooses short walks around the home point at two units per second and pauses for 1.5 seconds between them. The client interpolates each walk, including when a player comes into range partway through it. The path stays at the spawn's elevation. Choose an open, level spot when enabling wandering on another spawn. Spawns without a wander row stand still.
 
+### Level-one combat
+
+Each class enters with its faction’s starting weapon equipped, three tier-one abilities in the ability book, and the following default bindings.
+
+| Class | Key 1 | Key 2 | Key 3 |
+| --- | --- | --- | --- |
+| Warrior | Relentless Strikes | Rampage | Kick |
+| Engineer | Pulse Blast | Electrocute | Zap |
+| Esper | Telekinetic Strike | Mind Burst | Crush |
+| Medic | Discharge | Gamma Rays | Paralytic Surge |
+| Stalker | Shred | Impale | Stagger |
+| Spellslinger | Quick Draw | Charged Shot | Gate |
+
+Use the Ability Builder out of combat to move abilities between unlocked slots. User saves each character’s bindings in MySQL. Existing saved layouts take precedence over the defaults, and newly learned abilities appear in the book.
+
+World resolves casts against the practice creatures on its clock. A cast or channel can miss if the target leaves its area before impact. Pulse Blast builds Volatility for Electrocute, Telekinetic Strike builds Psi Points for Mind Burst, and Discharge rebuilds Actuators for Gamma Rays. Charged Shot fires when released or when its hold expires. Gate blinks forward on the current plane and saves the destination through User.
+
+Damage uses practice values with zero gear power. Targeting uses creature centers and simplified beam and cone geometry. Terrain collision for Gate, innate stances, interrupt armor, and higher tiers are outside this level-one action-bar implementation.
+
 ### Stalker combat practice
 
 Run `SOURCE sql/schema.sql` and `SOURCE sql/local_training_target.sql` in the realm database, then restart World. The second fixture places a hostile **Target Dummy** in world 3460, zone 5966 at `(145.397, -881.608, -417.391)`. It can share the area with the friendly Rowsdower.
-
-A Stalker starts with claws equipped, **Shred** on key 1 and **Impale** on key 2. Use the Ability Builder out of combat to move either ability to an unlocked class slot. User saves the character’s bindings in MySQL and restores them on the next login.
 
 For Shred, select the dummy and face it within 6.5 units. Each hit deals 25 physical damage and starts a one-second cooldown. For Impale, face up to two enemies within seven units and press 2. World checks a 70-degree cone, spends 35 suit power on a hit and starts a half-second cooldown. With the practice realm’s zero assault power, level-one Impale deals 32 damage from the front or 35 from behind. Nearby players receive the cast and the resulting health changes.
 

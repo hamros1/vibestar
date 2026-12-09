@@ -4,6 +4,7 @@ import std.conv : to;
 import core.time : MonoTime;
 import std.math : atan2, cos, sin, sqrt, PI;
 import std.random : uniform;
+import wildstar.world.combat : ControlEffect;
 import wildstar.world.loot : LootTemplate;
 import wildstar.mysql : MySql;
 import wildstar.world.character : CharacterLocation;
@@ -23,6 +24,7 @@ struct CreatureSpawn
     uint meleeDamage;
     LootTemplate loot;
     ulong opponentCharacter, nextSwing;
+    ControlEffect control;
     bool returningHome;
     MonoTime recoverAt;
     CharacterLocation home, location;
@@ -41,6 +43,7 @@ struct CreatureSpawn
         sampleTime = now;
         walkEnd = 0;
         opponentCharacter = nextSwing = 0;
+        control = ControlEffect.init;
         returningHome = false;
     }
 

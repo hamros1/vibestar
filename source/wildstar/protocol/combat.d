@@ -52,7 +52,7 @@ ubyte[] actionBar(ActionSet set, uint result = 1)
 }
 
 // Build 16042 submits twelve slots. Slots 0–7 hold class abilities.
-uint readActionSet(Packet packet, uint level, out ActionSet set)
+uint readActionSet(Packet packet, uint classId, uint level, out ActionSet set)
 {
     auto r = BitReader(packet.body);
     auto count = r.get!4();
@@ -62,7 +62,7 @@ uint readActionSet(Packet packet, uint level, out ActionSet set)
     {
         auto base = r.get!32();
         if (!base) continue;
-        if (base != shredBase && base != impaleBase) result = 3;
+        if (abilityFor(classId, base) is null) result = 3;
         else if (i >= set.slots.length || level < slotLevels[i]) result = 0x18;
         else
         {
@@ -74,7 +74,7 @@ uint readActionSet(Packet packet, uint level, out ActionSet set)
     foreach (i; 0 .. r.get!5()) // tier changes
     {
         uint base = r.get!18(), tier = r.get!8();
-        if ((base != shredBase && base != impaleBase) || tier != 1) result = 0x29;
+        if ((abilityFor(classId, base) is null) || tier != 1) result = 0x29;
     }
     auto amps = r.get!7();
     r.skip(amps * 16);
@@ -83,21 +83,23 @@ uint readActionSet(Packet packet, uint level, out ActionSet set)
     return result;
 }
 
-private ulong abilityGuid(uint player, uint base) @safe
+private ulong abilityGuid(uint player, uint classId, uint base) @safe
 {
-    return base == shredBase ? player : (1UL << 48) | player;
+    foreach (i, ref ability; kitFor(classId).abilities)
+        if (ability.base == base) return (cast(ulong)i << 48) | player;
+    assert(false, "Unknown ability in action set");
 }
 
 // The cast request addresses the ability inventory by bag index. Keep it aligned
 // with LAS slots even when the player swaps or removes shortcuts.
-ubyte[][] abilityItems(uint player, ActionSet before, ActionSet after)
+ubyte[][] abilityItems(uint player, uint classId, ActionSet before, ActionSet after)
 {
     ubyte[][] frames;
     foreach (slot, base; before.slots)
         if (base && after.slots[slot] != base)
         {
             BitWriter item;
-            item.put!64(abilityGuid(player, base));
+            item.put!64(abilityGuid(player, classId, base));
             item.put!6(0x31);
             frames ~= encodeFrame(0x148, item.bytes);
         }
@@ -105,25 +107,26 @@ ubyte[][] abilityItems(uint player, ActionSet before, ActionSet after)
         if (base && before.slots[slot] != base)
         {
             BitWriter item;
-            writeItem(item, abilityGuid(player, base), base, 4, cast(uint)slot);
+            writeItem(item, abilityGuid(player, classId, base), base, 4, cast(uint)slot);
             frames ~= encodeFrame(0x111, item.bytes);
         }
     return frames;
 }
 
-ubyte[][] starterActionBar(uint player, ActionSet set)
+ubyte[][] starterActionBar(uint player, uint classId, ActionSet set)
 {
     ActionSet empty;
     empty.slots[] = 0;
     BitWriter book;
-    book.put!32(2);
-    foreach (base; [shredBase, impaleBase])
+    auto kit = kitFor(classId);
+    book.put!32(kit.abilities.length);
+    foreach (ref ability; kit.abilities)
     {
-        book.put!18(base);
+        book.put!18(ability.base);
         book.put!4(1);
         book.put!3(0);
     }
-    return abilityItems(player, empty, set) ~ [encodeFrame(0x1a0, book.bytes), actionBar(set)];
+    return abilityItems(player, classId, empty, set) ~ [encodeFrame(0x1a0, book.bytes), actionBar(set)];
 }
 
 ubyte[] castFailed(uint clientId, CastResult result, uint spell)
@@ -135,11 +138,11 @@ ubyte[] castFailed(uint clientId, CastResult result, uint spell)
     return encodeFrame(0x7fc, b.bytes);
 }
 
-ubyte[] suitPowerChanged(uint unit, uint power)
+ubyte[] resourceChanged(uint unit, uint stat, uint power)
 {
     BitWriter b;
     b.put!32(unit);
-    b.put!5(5); // Resource3
+    b.put!5(stat);
     b.putFloat(power);
     return encodeFrame(0x935, b.bytes);
 }
@@ -149,8 +152,8 @@ ubyte[] castConfirmed(const ref CombatHit hit)
     BitWriter b;
     b.put!32(hit.request.clientId);
     b.put!32(hit.id);
-    b.put!32(hit.impacts[0].target);
-    b.vector(hit.impacts[0].destination.position);
+    b.put!32(hit.primary);
+    b.vector(hit.destination.position);
     b.putFloat(hit.origin.yaw);
     b.put!8(0);
     b.put!8(0);
@@ -219,21 +222,69 @@ ubyte[] abilityCooldown(uint spell, uint milliseconds)
     return encodeFrame(0x804, b.bytes);
 }
 
+ubyte[] creatureControl(uint unit, ControlEffect effect, bool applied)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!5(effect.state);
+    if (!applied) b.put!32(effect.castId);
+    b.put!32(effect.id);
+    if (!applied) b.put!1(1);
+    return encodeFrame(applied ? 0x87f : 0x880, b.bytes);
+}
+
+ubyte[][] chargeThreshold(const ref CombatHit hit)
+{
+    ubyte[][] frames;
+    BitWriter b;
+    if (hit.begin)
+    {
+        b.put!18(hit.spell);
+        b.put!18(hit.spell);
+        b.put!18(0);
+        b.put!32(hit.id);
+        frames ~= encodeFrame(0x816, b.bytes);
+    }
+    else if (hit.finish)
+    {
+        b.put!18(hit.spell);
+        b.put!1(hit.cooldown != 0);
+        frames ~= encodeFrame(0x814, b.bytes);
+    }
+    else if (hit.chargeStage)
+    {
+        b.put!18(hit.spell);
+        b.put!8(hit.chargeStage - 1);
+        frames ~= encodeFrame(0x817, b.bytes);
+    }
+    return frames;
+}
+
 private void writeTelegraphs(ref BitWriter b, const ref CombatHit hit)
 {
-    b.put!8(hit.spell == impaleSpell ? 1 : 0);
-    if (hit.spell == impaleSpell)
+    import std.math : cos, sin;
+    // Gamma Rays has three parallel beams, each with its own client telegraph.
+    auto count = hit.telegraph == 310 ? 3 : (hit.telegraph != 0 ? 1 : 0);
+    b.put!8(count);
+    foreach (i; 0 .. count)
     {
-        b.put!16(2102); // TelegraphDamage for tier-one Impale
+        b.put!16(hit.telegraph + i);
         b.put!32(hit.caster);
         b.put!8(3);
-        b.vector(hit.origin.position);
+        float[3] position = hit.origin.position;
+        if (count == 3)
+        {
+            float offset = i == 1 ? 1.2f : i == 2 ? -1.2f : 0;
+            position[0] += offset * cos(hit.origin.yaw);
+            position[2] -= offset * sin(hit.origin.yaw);
+        }
+        b.vector(position);
         b.putFloat(hit.origin.yaw);
         b.putFloat(0);
     }
 }
 
-ubyte[][] abilityHit(const ref CombatHit hit)
+private ubyte[] spellStart(const ref CombatHit hit)
 {
     BitWriter start;
     start.put!32(hit.id);
@@ -242,7 +293,7 @@ ubyte[][] abilityHit(const ref CombatHit hit)
     start.put!18(0);
     start.put!32(hit.caster);
     start.put!16(0);
-    start.put!32(hit.impacts[0].target);
+    start.put!32(hit.primary);
     start.vector(hit.origin.position);
     start.putFloat(hit.origin.yaw);
     start.put!8(0); // extra positions
@@ -250,10 +301,15 @@ ubyte[][] abilityHit(const ref CombatHit hit)
     start.put!1(1); // player initiated
     start.put!1(0);
 
+    return encodeFrame(0x7ff, start.bytes);
+}
+
+private ubyte[] spellGo(const ref CombatHit hit)
+{
     BitWriter go;
     go.put!32(hit.id);
     go.put!1(0);
-    go.vector(hit.impacts[0].destination.position);
+    go.vector(hit.destination.position);
     go.put!8(hit.impacts.length);
     foreach (i, impact; hit.impacts)
     {
@@ -262,16 +318,33 @@ ubyte[][] abilityHit(const ref CombatHit hit)
         go.put!8(i == 0 ? 1 : 0);
         go.put!16(1);
         go.put!4(2);
-        go.put!8(0);
+        go.put!8(impact.control.id != 0);
+        if (impact.control.id)
+        {
+            go.put!19(impact.control.tableId);
+            go.put!32(impact.control.id);
+            go.put!32(0); // delay
+            go.put!32(impact.control.expiresAt - hit.time);
+            go.put!2(0);
+            go.put!1(0);
+        }
     }
     go.put!8(0); // extra positions
     writeTelegraphs(go, hit);
     go.put!8(0); // missiles
     go.put!8(0xff); // final phase
 
-    auto frames = [encodeFrame(0x7ff, start.bytes), encodeFrame(0x7f4, go.bytes)];
+    return encodeFrame(0x7f4, go.bytes);
+}
+
+ubyte[][] abilityHit(const ref CombatHit hit)
+{
+    ubyte[][] frames;
+    if (hit.begin) frames ~= spellStart(hit);
+    if (hit.resolve) frames ~= spellGo(hit);
     foreach (impact; hit.impacts)
     {
+        if (hit.spell == 34355) continue; // Gate only applies control
         BitWriter damage;
         damage.put!6(3); // direct damage
         damage.put!32(impact.damage);
@@ -280,7 +353,7 @@ ubyte[][] abilityHit(const ref CombatHit hit)
         damage.put!1(0); // vulnerable
         damage.put!1(impact.health == 0); // killed
         damage.put!1(0); // periodic
-        damage.put!3(1); // physical
+        damage.put!3(hit.school);
         damage.put!8(8); // damage effect
         damage.put!32(hit.caster);
         damage.put!32(impact.target);
@@ -289,7 +362,11 @@ ubyte[][] abilityHit(const ref CombatHit hit)
         frames ~= encodeFrame(0x247, damage.bytes);
         frames ~= healthChanged(impact.target, impact.health);
     }
-    BitWriter finish;
-    finish.put!32(hit.id);
-    return frames ~ [encodeFrame(0x7fe, finish.bytes)];
+    if (hit.finish)
+    {
+        BitWriter finish;
+        finish.put!32(hit.id);
+        frames ~= encodeFrame(0x7fe, finish.bytes);
+    }
+    return frames;
 }
