@@ -11,6 +11,8 @@ import wildstar.protocol.frame : Packet;
 import wildstar.protocol.loot;
 import wildstar.protocol.movement;
 import wildstar.world.combat;
+import wildstar.protocol.quest;
+import wildstar.world.quest;
 import wildstar.world.creature : CreatureSpawn;
 import wildstar.world.loot;
 import wildstar.world.map;
@@ -25,6 +27,8 @@ final class SimulationVisit : WorldVisit
     private VisitHost host;
     private string realmName;
     private bool portalEnabled;
+    private QuestTemplate[] quests;
+    private uint dialogUnit;
     debug (CombatTrace) private bool[ushort] seenOpcodes;
 
     static WorldVisit open(LocalMap world, Arrival arrival, VisitHost host)
@@ -36,6 +40,7 @@ final class SimulationVisit : WorldVisit
         visit.world = world;
         visit.unit = unit;
         visit.host = host;
+        visit.quests = arrival.quests;
         visit.realmName = arrival.realmName;
         visit.portalEnabled = arrival.portalEnabled;
         foreach (frame; arrivalPackets(unit, LocalRealm.id, arrival.bag)) host.send(frame);
@@ -140,6 +145,32 @@ final class SimulationVisit : WorldVisit
         }
         else if (inner.opcode == lootItemRequest || inner.opcode == lootVacuum)
             collectLoot(inner);
+        else if (inner.opcode == interact)
+        {
+            dialogUnit = 0;
+            auto target = dialogTarget(inner);
+            auto creature = world.dialogCreature(unit, target);
+            foreach (quest; quests)
+                if (quest.giver == creature)
+                {
+                    dialogUnit = target;
+                    host.send(dialogStart(target));
+                    break;
+                }
+        }
+        else if (inner.opcode == acceptQuest || inner.opcode == completeQuest ||
+            inner.opcode == abandonQuest || inner.opcode == trackQuest)
+        {
+            auto command = readQuestCommand(inner);
+            foreach (quest; quests)
+                if (quest.id == command.id)
+                {
+                    if (command.action == QuestAction.track || command.action == QuestAction.abandon ||
+                        world.dialogCreature(unit, dialogUnit) == quest.giver)
+                        host.requestQuest(command);
+                    break;
+                }
+        }
         else if (!tagged)
             return MapEvent.none;
         else if (tag == 3)
@@ -215,7 +246,7 @@ final class SimulationVisit : WorldVisit
     {
         auto request = readCast(packet);
         if (request.released) return;
-        auto result = world.castShred(unit, request);
+        auto result = world.castShred(unit, request, &host.reportKill);
         debug (CombatTrace) stderr.writefln("Cast unit=%s opcode=%04x slot=%s target=%s result=%s",
             unit.id, packet.opcode, request.slot, request.target, result);
         if (result != CastResult.ok)

@@ -10,6 +10,7 @@ import wildstar.cluster.link;
 import wildstar.cluster.wire;
 import wildstar.protocol.frame : encodeFrame, Packet;
 import wildstar.world.character : CharacterLocation;
+import wildstar.world.quest;
 import wildstar.world.loot : GroundLoot;
 import wildstar.world.map : MapEvent;
 import wildstar.world.port;
@@ -107,6 +108,8 @@ final class RemoteVisit : WorldVisit
                 case Message.location: host.saveLocation(unpack!CharacterLocation(event.body)); break;
                 case Message.revive: host.revive(unpack!CharacterLocation(event.body)); break;
                 case Message.death: result = pack(host.saveDeath()); break;
+                case Message.quest: host.requestQuest(unpack!QuestCommand(event.body)); break;
+                case Message.kill: host.reportKill(unpack!CreatureKill(event.body)); break;
                 case Message.loot: result = pack(host.collect(unpack!GroundLoot(event.body))); break;
                 case Message.end:
                     sendMessage(events, Message.reply);

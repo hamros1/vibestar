@@ -6,6 +6,7 @@ import std.exception : enforce;
 import std.uni : toLower;
 import wildstar.world.character;
 import wildstar.world.loot;
+import wildstar.world.quest;
 import wildstar.mysql : MySql, DbError;
 
 final class CharacterStore
@@ -139,12 +140,23 @@ final class CharacterStore
             db.execute!"COMMIT"();
             return Pickup(PickupResult.alreadySaved);
         }
+        auto pickup = grantItem(drop.characterId, drop.item.itemId, drop.item.stackLimit);
+        if (pickup.result != PickupResult.full)
+            db.execute!"INSERT INTO character_loot_claim (claim_key,item_guid) VALUES (?,?)"(
+                drop.claimKey[], pickup.item.guid);
+        db.execute!"COMMIT"();
+        return pickup;
+    }
+
+    // The calling transaction holds the character row lock.
+    private Pickup grantItem(ulong id, uint itemId, uint stackLimit)
+    {
         bool[bagSlots] occupied;
         Pickup pickup;
-        foreach (item; inventory(drop.characterId))
+        foreach (item; inventory(id))
         {
             occupied[item.slot] = true;
-            if (item.itemId == drop.item.itemId && item.count < drop.item.stackLimit)
+            if (item.itemId == itemId && item.count < stackLimit)
             {
                 ++item.count;
                 db.execute!"UPDATE character_inventory SET stack_count=? WHERE guid=?"(item.count, item.guid);
@@ -158,14 +170,88 @@ final class CharacterStore
                 if (!used)
                 {
                     db.execute!(`INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count)
-                        VALUES (?,?,?,1)`)(drop.characterId, slot, drop.item.itemId);
-                    pickup = Pickup(PickupResult.added, BagItem(db.lastId, drop.item.itemId, cast(uint)slot, 1));
+                        VALUES (?,?,?,1)`)(id, slot, itemId);
+                    pickup = Pickup(PickupResult.added, BagItem(db.lastId, itemId, cast(uint)slot, 1));
                     break;
                 }
         }
-        if (pickup.result != PickupResult.full)
-            db.execute!"INSERT INTO character_loot_claim (claim_key,item_guid) VALUES (?,?)"(
-                drop.claimKey[], pickup.item.guid);
+        return pickup;
+    }
+
+    QuestTemplate[] quests(uint faction)
+    {
+        QuestTemplate[] found;
+        foreach (row; db.query!(`SELECT id,giver_creature,target_creature,alternate_target,
+                required_kills,reward_item,reward_stack_limit FROM quest_template WHERE faction=? ORDER BY id`)(faction))
+            found ~= QuestTemplate(row[0].to!ushort, row[1].to!uint, row[2].to!uint, row[3].to!uint,
+                row[4].to!uint, row[5].to!uint, row[6].to!uint);
+        return found;
+    }
+
+    JournalEntry journalEntry(ulong owner, QuestTemplate quest)
+    {
+        auto rows = db.query!"SELECT progress,tracked,rewarded FROM character_quest WHERE character_id=? AND quest_id=?"(
+            owner, quest.id);
+        if (!rows.length) return JournalEntry(quest.id, QuestState.mentioned);
+        auto progress = rows[0][0].to!uint;
+        auto state = rows[0][2] == "1" ? QuestState.completed :
+            progress >= quest.required ? QuestState.achieved : QuestState.accepted;
+        return JournalEntry(quest.id, state, progress, rows[0][1] == "1");
+    }
+
+    bool acceptQuest(ulong owner, ushort quest)
+    {
+        return db.execute!"INSERT IGNORE INTO character_quest (character_id,quest_id) VALUES (?,?)"(owner, quest) == 1;
+    }
+
+    bool abandonQuest(ulong owner, ushort quest)
+    {
+        return db.execute!"DELETE FROM character_quest WHERE character_id=? AND quest_id=? AND rewarded=0"(owner, quest) == 1;
+    }
+
+    void trackQuest(ulong owner, ushort quest, bool tracked)
+    {
+        db.execute!"UPDATE character_quest SET tracked=? WHERE character_id=? AND quest_id=? AND rewarded=0"(
+            cast(uint)tracked, owner, quest);
+    }
+
+    QuestCredit[] creditKill(ubyte[16] key, CreditTarget[] targets)
+    {
+        QuestCredit[] changes;
+        if (!targets.length) return changes;
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        foreach (target; targets)
+        {
+            auto owner = target.character;
+            auto quest = target.quest;
+            auto rows = db.query!(`SELECT progress FROM character_quest WHERE character_id=? AND quest_id=?
+                AND rewarded=0 AND progress<? FOR UPDATE`)(owner, quest.id, quest.required);
+            if (!rows.length) continue;
+            if (!db.execute!(`INSERT IGNORE INTO character_quest_credit (character_id,quest_id,kill_key)
+                VALUES (?,?,?)`)(owner, quest.id, key[])) continue;
+            auto progress = rows[0][0].to!uint + 1;
+            db.execute!"UPDATE character_quest SET progress=? WHERE character_id=? AND quest_id=?"(progress, owner, quest.id);
+            changes ~= QuestCredit(owner, quest.id, progress, progress == quest.required);
+        }
+        db.execute!"COMMIT"();
+        return changes;
+    }
+
+    Pickup turnInQuest(ulong owner, QuestTemplate quest)
+    {
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        enforce(db.query!"SELECT id FROM characters WHERE id=? FOR UPDATE"(owner).length == 1, "Missing reward owner");
+        auto eligible = db.query!(`SELECT quest_id FROM character_quest WHERE character_id=? AND quest_id=?
+            AND progress>=? AND rewarded=0 FOR UPDATE`)(owner, quest.id, quest.required);
+        Pickup pickup = Pickup(PickupResult.alreadySaved);
+        if (eligible.length)
+        {
+            pickup = grantItem(owner, quest.rewardItem, quest.stackLimit);
+            if (pickup.result != PickupResult.full)
+                db.execute!"UPDATE character_quest SET rewarded=1 WHERE character_id=? AND quest_id=?"(owner, quest.id);
+        }
         db.execute!"COMMIT"();
         return pickup;
     }

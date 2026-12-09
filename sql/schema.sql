@@ -131,3 +131,34 @@ CREATE TABLE IF NOT EXISTS character_loot_claim (
     item_guid BIGINT UNSIGNED NOT NULL,
     FOREIGN KEY (item_guid) REFERENCES character_inventory(guid) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+
+-- Single-objective kill quests for the local realm.
+CREATE TABLE IF NOT EXISTS quest_template (
+    id SMALLINT UNSIGNED PRIMARY KEY CHECK (id BETWEEN 1 AND 32767),
+    faction SMALLINT UNSIGNED NOT NULL,
+    giver_creature INT UNSIGNED NOT NULL,
+    target_creature INT UNSIGNED NOT NULL,
+    alternate_target INT UNSIGNED NOT NULL DEFAULT 0,
+    required_kills INT UNSIGNED NOT NULL CHECK (required_kills > 0),
+    reward_item INT UNSIGNED NOT NULL CHECK (reward_item BETWEEN 1 AND 262143),
+    reward_stack_limit INT UNSIGNED NOT NULL CHECK (reward_stack_limit > 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS character_quest (
+    character_id BIGINT UNSIGNED NOT NULL,
+    quest_id SMALLINT UNSIGNED NOT NULL,
+    progress INT UNSIGNED NOT NULL DEFAULT 0,
+    tracked BOOLEAN NOT NULL DEFAULT TRUE,
+    rewarded BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (character_id, quest_id),
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE,
+    FOREIGN KEY (quest_id) REFERENCES quest_template(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS character_quest_credit (
+    character_id BIGINT UNSIGNED NOT NULL,
+    quest_id SMALLINT UNSIGNED NOT NULL,
+    kill_key BINARY(16) NOT NULL,
+    PRIMARY KEY (character_id, quest_id, kill_key),
+    FOREIGN KEY (character_id, quest_id) REFERENCES character_quest(character_id, quest_id) ON DELETE CASCADE
+) ENGINE=InnoDB;

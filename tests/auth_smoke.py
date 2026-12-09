@@ -1885,6 +1885,204 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(mysql("SELECT character_id FROM character_private_instance", self.database).strip(),
                              str(solo[0]))
 
+    def test_servicebot_quest_shared_credit_and_reward(self):
+        for fixture in ("local_practice_bot", "local_servicebot_quest"):
+            mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
+        # Ten independently killable Servicebots at the practice point exercise the native goal.
+        pos = (145, -882, -417)
+        mysql("UPDATE creature_template SET health=25 WHERE id=50868;"
+              "UPDATE creature_spawn SET x=145,y=-882,z=-417 WHERE id=3;"
+              "DELETE FROM creature_loot_template WHERE template_id=50868;"
+              "INSERT INTO creature_spawn (id,template_id,realm,world,zone,x,y,z,yaw) VALUES " +
+              ",".join(f"({i},50868,1,3460,5966,145,-882,-417,0)" for i in range(5, 14)), self.database)
+        self.stop()
+        split = not os.environ.get("WILDSTAR_TEST_STANDALONE")
+        self.start(private_workers=("_private",) if split else ())
+        bravo, solo = "bravo@example.test", "solo@example.test"
+        for account in (bravo, solo):
+            self.create_account(account, PASSWORD)
+
+        def fields(*parts):
+            bits = BitFields()
+            for value, width in parts:
+                bits.write(value, width)
+            return bits.bytes()
+
+        def create(client, name, faction, private=False):
+            status, char_id = self.create(client, name)
+            self.assertEqual(status, 3)
+            mysql(f"UPDATE characters SET class=5,faction={faction} WHERE id={char_id};"
+                  f"INSERT INTO character_locations VALUES ({char_id},3460,5966,145,-882,-417,0);" +
+                  (f"INSERT INTO character_private_instance VALUES ({char_id})" if private else ""), self.database)
+            return self.roster(client, {char_id: (pos, 0, 5966)})[0][0]
+
+        def enter(client, record, state, progress=0, bag=(), tracked=True):
+            unit = self.assert_arrival(client, record, position=pos, yaw=0, bag=bag)
+            self.assertEqual([client.receive()[0] for _ in range(3)], [0x111, 0x1a0, 0x19d])
+            client.send(0x635, struct.pack("<I", unit), map_message=True)
+            self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
+            op, body = client.receive()
+            self.assertEqual(op, 0x35f)
+            read = BitFields(body).read
+            quest = 10045 if record[5] == 167 else 10108
+            self.assertEqual(read(32), int(state == 3))
+            if state == 3:
+                self.assertEqual((read(15), read(1)), (quest, 0))
+            self.assertEqual(read(32), int(state == 5))
+            if state == 5:
+                self.assertEqual((read(15), read(4)), (quest, state))
+            self.assertEqual(read(32), int(state in (1, 2)))
+            if state in (1, 2):
+                self.assertEqual((read(15), read(4), read(32), read(32), read(32), read(32)),
+                                 (quest, state, 0, 2 * tracked + 4 * (state == 2), 1, progress))
+                self.assertEqual(read(64), 0)
+            self.assertEqual(read(64), 0)
+            return unit, quest
+
+        def npcs(client):
+            bots = []
+            giver = None
+            for _ in range(11):
+                op, body = client.receive()
+                self.assertEqual(op, 0x262)
+                read = BitFields(body).read
+                unit, kind, entry = read(32), read(6), read(18)
+                self.assertEqual(kind, 0)
+                if entry == 39994:
+                    bots.append(unit)
+                else:
+                    self.assertEqual(entry, 47431)
+                    giver = unit
+            self.assertEqual(len(bots), 10)
+            self.assertIsNotNone(giver)
+            return giver, bots
+
+        def talk(client, giver):
+            self.assertEqual(client(0x7ea, struct.pack("<IB", giver, 0x25), map_message=True),
+                             (0x357, struct.pack("<IB", giver, 0)))
+
+        def accept(client, quest):
+            client.send(0x35b, fields((300, 9), (0, 32), (quest, 15)), map_message=True)
+
+        def state_change(quest, state):
+            return 0x35c, fields((quest, 15), (state, 32), (0, 32))
+
+        def turn_in(client, quest):
+            client.send(0x35d, fields((quest, 15), (0, 15), (0, 1)), map_message=True)
+
+        def expect_progress(client, quest, count):
+            # Nearby clients can receive movement, combat and corpse removal before the journal update.
+            while True:
+                op, body = client.receive()
+                if op == 0x361:
+                    self.assertEqual(body, fields((quest, 15), (0, 32), (count, 32)))
+                    return
+                self.assertIn(op, (0x638, 0x7ff, 0x7f4, 0x247, 0x937, 0x7fe, 0x88c, 0x804, 0x355, 0x262))
+
+        def progress_for(record):
+            return mysql(f"SELECT progress FROM character_quest WHERE character_id={record[0]}", self.database).strip()
+
+        with (self.world_session() as a, self.world_session(bravo) as b, self.world_session(solo) as c):
+            spectator = create(c, "Solo Pilot", 166, private=split)
+            cid, cq = enter(c, spectator, 5)
+            if split:
+                self.assert_chat_received(c, "Entered the private test instance.", (0, ""), 0, channel=2)
+            cgiver, _ = npcs(c)
+            talk(c, cgiver)
+            accept(c, cq)
+            self.assertEqual(c.receive(), state_change(cq, 1))
+
+            alpha = create(a, "Alpha Pilot", 166)
+            aid, aq = enter(a, alpha, 5)
+            if not split:
+                self.assert_peer_appears(a, cid, spectator, pos, 0)
+            giver, bots = npcs(a)
+            accept(a, aq)  # Requires a local dialog with Noelia.
+            talk(a, giver)
+            self.assertEqual(progress_for(alpha), "")
+            accept(a, aq)
+            self.assertEqual(a.receive(), state_change(aq, 1))
+            accept(a, aq)
+            turn_in(a, aq)
+            talk(a, giver)  # Both duplicate acceptance and premature turn-in were ignored.
+
+            partner = create(b, "Bravo Pilot", 167)
+            bid, bq = enter(b, partner, 5)
+            for _ in range(1 if split else 2):
+                self.assertEqual([b.receive()[0] for _ in range(2)], [0x262, 0x8b8])
+            self.assert_peer_appears(a, bid, partner, pos, 0)
+            self.assertEqual(npcs(b), (giver, bots))
+            talk(b, giver)
+            accept(b, bq)
+            self.assertEqual(b.receive(), state_change(bq, 1))
+            group = self.party_invite(a, b, [alpha], partner[1])
+            b.send(0x41a, struct.pack("<QB4x", group, 1))
+            self.assert_invite_result(a, group, partner[1], 2)
+            for client, me in ((a, alpha), (b, partner)):
+                self.assert_party_roster(client, group, me, [alpha, partner])
+                self.assert_associations(client, group, [aid, bid])
+
+            if split:
+                # A party member at the same coordinates on a different worker receives no credit.
+                self.assertEqual(self.party_invite(a, c, [alpha, partner], spectator[1]), group)
+                c.send(0x41a, struct.pack("<QB4x", group, 1))
+                self.assert_invite_result(a, group, spectator[1], 2)
+                for client in (a, b):
+                    self.assertEqual(client.receive()[0], 0x405)
+                self.assert_party_roster(c, group, spectator, [alpha, partner, spectator])
+                self.assert_associations(c, group, [cid])
+
+            for i, bot in enumerate(bots, 1):
+                if i == 2 or i == 3:
+                    point = (145, -831, -417) if i == 2 else pos
+                    cmd = (2, float_bits(*point), 97)
+                    b.send(0x637, movement(cmd, clock=i * 1000), map_message=True)
+                    self.assertEqual(a.receive()[0], 0x638)
+                if i > 1:
+                    time.sleep(1.05)
+                a.send(0x4db, struct.pack("<HIB", 0, bot, 1), map_message=True)
+                expect_progress(a, aq, i)
+                if i != 2:
+                    expect_progress(b, bq, i if i == 1 else i - 1)
+            self.assertEqual(a.receive(), state_change(aq, 2))
+            self.assertEqual([progress_for(r) for r in (alpha, partner, spectator)], ["10", "9", "0"])
+            b.send(0x364, fields((bq, 15), (0, 1)), map_message=True)
+            # Fence the tracking change before stopping the services.
+            b.send(0xbf, b"\x01", map_message=True)
+            opcode, _ = b.receive()
+            while opcode in (0x355, 0x262):  # corpse removal or respawn
+                opcode, _ = b.receive()
+            self.assertEqual(opcode, 0x92)
+
+        self.stop()
+        self.start()
+        with self.world_session(bravo) as b:
+            enter(b, partner, 1, 9, tracked=False)
+        self.stop()
+        self.start()
+        with self.world_session() as a:
+            enter(a, alpha, 2, 10)
+            giver, _ = npcs(a)
+            talk(a, giver)
+            # A full bag preserves the earned reward for a subsequent retry.
+            mysql("INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) VALUES " +
+                  ",".join(f"({alpha[0]},{slot},8115,100)" for slot in range(16)), self.database)
+            turn_in(a, aq)
+            self.assertEqual(a.receive(), (0x106, b"\x1b"))
+            mysql(f"DELETE FROM character_inventory WHERE character_id={alpha[0]}", self.database)
+            turn_in(a, aq)
+            op, body = a.receive()
+            self.assertEqual(op, 0x111)
+            guid = struct.unpack_from("<Q", body)[0]
+            self.assert_bag_item(BitFields(body).read, guid, 8115, 0, 1, 0xf)
+            self.assertEqual(a.receive(), state_change(aq, 3))
+            turn_in(a, aq)
+            talk(a, giver)
+        self.stop()
+        self.start()
+        with self.world_session() as a:
+            enter(a, alpha, 3, bag=[(guid, 8115, 0, 1)])
+
     @unittest.skipIf(os.environ.get("WILDSTAR_TEST_STANDALONE"), "requires private instances")
     def test_isolated_servicebots_and_saved_instance_loot(self):
         mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)

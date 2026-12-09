@@ -10,6 +10,7 @@ import wildstar.net.server : acceptLoop;
 import wildstar.net.transport : readFrame;
 import wildstar.protocol.frame : Packet, decodeHeader, headerSize;
 import wildstar.world.character : CharacterLocation;
+import wildstar.world.quest;
 import wildstar.world.loot : GroundLoot, Pickup;
 import wildstar.world.instances : InstanceMaps;
 import wildstar.world.port;
@@ -53,6 +54,8 @@ private final class RemoteHost : VisitHost
         try { return unpack!bool(exchange(Message.death)); }
         catch (Exception) { return false; }
     }
+    override void requestQuest(QuestCommand q) { exchange(Message.quest, pack(q)); }
+    override void reportKill(CreatureKill k) { exchange(Message.kill, pack(k)); }
     override Pickup collect(GroundLoot d) { return unpack!Pickup(exchange(Message.loot, pack(d))); }
 }
 

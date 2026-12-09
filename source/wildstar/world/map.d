@@ -7,6 +7,7 @@ import std.math : abs, atan2, cos, sin;
 import wildstar.world.combat;
 import wildstar.world.loot;
 import wildstar.world.character : Character, CharacterLocation;
+import wildstar.world.quest : CreatureKill;
 import wildstar.world.creature : CreatureSpawn;
 
 enum MovementKind : uint
@@ -598,8 +599,25 @@ final class LocalMap
             player.selectedCreature = (target in player.visibleCreatures) !is null ? target : 0;
     }
 
-    CastResult castShred(WorldUnit caster, CastRequest request)
+    uint dialogCreature(WorldUnit player, uint unitId)
     {
+        synchronized (this)
+        {
+            if (!player.health || player.phase != WorldUnit.Phase.spawned || unitId !in player.visibleCreatures)
+                return 0;
+            foreach (ref npc; creaturesByWorld.get(player.location.world, null))
+                if (npc.unitId == unitId && npc.life == CreatureSpawn.Life.alive &&
+                    npc.location.zone == player.location.zone && distanceSquared(npc.location, player.location) <= 8 * 8)
+                    return npc.creatureId;
+            return 0;
+        }
+    }
+
+    CastResult castShred(WorldUnit caster, CastRequest request, void delegate(CreatureKill) report = null)
+    {
+        CreatureKill kill;
+        // User may access its database and other sessions after World releases the map lock.
+        scope (success) if (kill.creature) report(kill);
         synchronized (this)
         {
             if (caster.observeHit is null || caster.phase != WorldUnit.Phase.spawned ||
@@ -636,6 +654,17 @@ final class LocalMap
                 {
                     bool wasWalking = target.walking;
                     target.die(simulationTime);
+                    if (report !is null)
+                    {
+                        import std.uuid : randomUUID;
+                        kill.creature = target.creatureId;
+                        kill.key = randomUUID().data;
+                        foreach (id, player; units)
+                            if (player.health && player.phase == WorldUnit.Phase.spawned &&
+                                player.location.world == target.location.world && player.location.zone == target.location.zone &&
+                                distanceSquared(player.location, target.location) <= 50 * 50)
+                                kill.nearby ~= id;
+                    }
                     if (wasWalking) refreshCreatureVisibility(target, true);
                 }
                 else if (target.meleeDamage && !target.opponentCharacter)

@@ -9,6 +9,9 @@ import std.uni : toLower;
 import wildstar.world.character : Character, InstanceRoute, partyInstanceBit, CharacterLocation, CreationCatalog, CreateResult, CreateStatus;
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
+import wildstar.world.quest;
+import wildstar.protocol.quest : questJournal, questState, objectiveUpdate;
+import wildstar.protocol.loot : bagChanged, inventoryFull;
 import wildstar.world.port;
 import wildstar.world.party : Party, PartyPeer;
 import wildstar.protocol.party;
@@ -185,6 +188,7 @@ private final class UserSession : UserEndpoint
     string name;
     ulong instanceId;
     bool notifyArrival;
+    QuestTemplate[] quests;
 
     this(RealmUser user, CharacterStore store, Socket peer, string account, ulong key, WorldOutbox outbox)
     {
@@ -368,8 +372,9 @@ private final class UserSession : UserEndpoint
     {
         if (route.worker.length && !route.id)
             route = characters.assignInstance(characterId, route.worker);
+        quests = characters.quests(character.option.faction);
         visit = slot.enter(Arrival(character, characters.inventory(characterId), user.realm.name,
-            health, user.privateWorkers.length != 0, route.id), this);
+            health, user.privateWorkers.length != 0, route.id, quests), this);
         if (visit !is null) instanceId = route.id;
     }
 
@@ -411,7 +416,16 @@ private final class UserSession : UserEndpoint
 
     override void arrived()
     {
-        user.arrive(this);
+        synchronized (user)
+        {
+            user.arrive(this);
+            if (quests.length)
+            {
+                JournalEntry[] journal;
+                foreach (quest; quests) journal ~= persistence.journalEntry(characterId, quest);
+                send(questJournal(journal));
+            }
+        }
         if (notifyArrival)
         {
             if (instanceId & partyInstanceBit) notice("Entered the party practice instance.");
@@ -471,6 +485,66 @@ private final class UserSession : UserEndpoint
     {
         persistence.revive(account, user.realm.id, characterId, location);
         synchronized (user) partyPeer.info.character.location = location;
+    }
+
+    override void requestQuest(QuestCommand command)
+    {
+        synchronized (user)
+        {
+            if (user.online.get(name.toLower, null) !is this) return;
+            foreach (quest; quests)
+            {
+                if (quest.id != command.id) continue;
+                final switch (command.action)
+                {
+                    case QuestAction.accept:
+                        if (persistence.acceptQuest(characterId, quest.id))
+                            send(questState(quest.id, QuestState.accepted));
+                        return;
+                    case QuestAction.abandon:
+                        if (persistence.abandonQuest(characterId, quest.id))
+                            send(questState(quest.id, QuestState.mentioned));
+                        return;
+                    case QuestAction.track:
+                        persistence.trackQuest(characterId, quest.id, command.tracked);
+                        return;
+                    case QuestAction.turnIn:
+                        auto pickup = persistence.turnInQuest(characterId, quest);
+                        if (pickup.result == PickupResult.full) send(inventoryFull());
+                        else if (pickup.result != PickupResult.alreadySaved)
+                        {
+                            send(bagChanged(pickup));
+                            send(questState(quest.id, QuestState.completed));
+                        }
+                        return;
+                }
+            }
+        }
+    }
+
+    override void reportKill(CreatureKill kill)
+    {
+        synchronized (user)
+        {
+            if (user.online.get(name.toLower, null) !is this) return;
+            CreditTarget[] eligible;
+            auto party = partyPeer.party;
+            foreach (id; kill.nearby)
+            {
+                auto peer = user.reserved.get(id, null);
+                if (!peer || peer.instanceId != instanceId || user.online.get(peer.name.toLower, null) !is peer)
+                    continue;
+                if (peer !is this && (!party || !party.formed || party !is peer.partyPeer.party)) continue;
+                foreach (quest; peer.quests)
+                    if (quest.credits(kill.creature)) eligible ~= CreditTarget(id, quest);
+            }
+            foreach (change; persistence.creditKill(kill.key, eligible))
+            {
+                auto peer = user.reserved[change.character];
+                peer.send(objectiveUpdate(change.quest, change.progress));
+                if (change.achieved) peer.send(questState(change.quest, QuestState.achieved));
+            }
+        }
     }
 
     override Pickup collect(GroundLoot drop)

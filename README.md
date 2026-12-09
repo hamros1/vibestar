@@ -143,6 +143,12 @@ Apply `sql/schema.sql` and `sql/local_practice_bot.sql`, then restart World. The
 
 User saves pickups in `character_inventory` and sends the saved item IDs, bag slots and stack counts on world entry. Broken Gears stack to 100. If all 16 base bag slots are occupied, a pickup can still fill a partial stack. A drop that cannot fit stays on the ground until it expires.
 
+### Noelia’s practice quest
+
+Apply `sql/schema.sql`, `sql/local_practice_bot.sql` and `sql/local_servicebot_quest.sql`, then restart User and the World workers together. Talk to **Noelia** near the Target Dummy in zone 5966 at `(150.397, -881.608, -421.391)`. Both factions can accept **Cryo Awakening Protocol**. The build-16042 journal asks for ten Holobots. On the local realm, killing Sabotaged Servicebots also counts toward those ten. Return to Noelia for one **Broken Gears**. This extra target and item reward are local practice settings.
+
+Each living party member with the quest gets one kill credit within 50 units of the creature, in the same zone and instance. Each character turns in individually. User saves progress, tracking and completion in MySQL. A full bag leaves the reward available for a later turn-in.
+
 ### Local chat
 
 Type `/say Hello` after entering the world. Players in the same world on the same realm hear plain-text messages from up to 155 units away, measured in three dimensions from the speaker’s current position. This range applies even across zone boundaries. The speaker receives one acknowledgement, including when speaking alone. Each nearby listener receives the line with the speaker’s character name and live unit ID. Lines can contain up to 499 UTF-16 code units. [Local chat protocol and routing](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/Chat/MapChat.cs)
