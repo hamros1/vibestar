@@ -32,13 +32,18 @@ private final class RemoteHost : VisitHost
         }
     }
 
-    override void send(ubyte[] frame)
+    private void publish(Message kind, ubyte[] frame)
     {
         synchronized (this)
         {
-            try { sendMessage(events, Message.frame, frame); }
+            try { sendMessage(events, kind, frame); }
             catch (Exception) { commands.shutdown(SocketShutdown.BOTH); }
         }
+    }
+    override void send(ubyte[] frame) { publish(Message.frame, frame); }
+    override void visiblePlayer(ulong characterId, uint unitId)
+    {
+        publish(Message.visiblePlayer, pack(VisiblePlayer(characterId, unitId)));
     }
     override void arrived() { exchange(Message.arrived); }
     override void saveLocation(CharacterLocation l) { exchange(Message.location, pack(l)); }

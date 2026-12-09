@@ -147,6 +147,10 @@ User saves pickups in `character_inventory` and sends the saved item IDs, bag sl
 
 Type `/say Hello` after entering the world. Players in the same world on the same realm hear plain-text messages from up to 155 units away, measured in three dimensions from the speaker’s current position. This range applies even across zone boundaries. The speaker receives one acknowledgement, including when speaking alone. Each nearby listener receives the line with the speaker’s character name and live unit ID. Lines can contain up to 499 UTF-16 code units. [Local chat protocol and routing](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Maps/Chat/MapChat.cs)
 
+### Parties
+
+Use the client's group invitation by character name. The invitee can accept or decline in the group dialog. User maintains the five-character roster, publishes party membership for visible units, and keeps the group together during World transfers. The leader can invite or disband. Members can leave individually. Logging out releases the member, a remaining group of two or more elects its next leader, and a party with one remaining member disbands. Invitations expire after one minute.
+
 ### Private whispers
 
 Use `/whisper` with another online character’s full name to send a plain-text message anywhere on the same realm, including across worlds. Names are case-insensitive. Only the addressed character receives the message. The sender gets an acknowledgement naming the recipient, or a delivery failure if the character is unavailable. A character can send and receive whispers from world entry until logout or disconnect. Whispers use the same 499 UTF-16 code unit limit as `/say`. [Whisper request format](https://github.com/NexusTomorrow/server/blob/dd9b230268004f02e6dc088b7c56d44171fe58ed/Source/NexusTomorrow.Network.World/Message/Model/Chat/ChatWhisper.cs)

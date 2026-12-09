@@ -20,6 +20,7 @@ interface VisitHost
 {
     void send(ubyte[] frame);
     void arrived();
+    void visiblePlayer(ulong characterId, uint unitId); // zero on departure
     void saveLocation(CharacterLocation location);
     bool saveDeath();
     void revive(CharacterLocation location);

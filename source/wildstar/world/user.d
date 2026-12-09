@@ -10,6 +10,8 @@ import wildstar.world.character : Character, InstanceRoute, CharacterLocation, C
 import wildstar.world.characterstore : CharacterStore;
 import wildstar.world.loot;
 import wildstar.world.port;
+import wildstar.world.party : Party, PartyPeer;
+import wildstar.protocol.party;
 import wildstar.world.map : MapEvent, WorldUnit;
 import wildstar.world.outbox : WorldOutbox;
 import wildstar.protocol.characters : characterList, creationResult, selectionUnavailable, slotEntitlement;
@@ -34,7 +36,7 @@ final class RealmUser
     private DbConfig database;
 
     private UserSession[string] online;
-    private bool[ulong] reserved;
+    private UserSession[ulong] reserved;
 
     this(LocalRealm realm, PrepareVisit prepare, DbConfig database, string creationTable, string[] privateWorkers)
     {
@@ -47,12 +49,12 @@ final class RealmUser
         this.database = database;
     }
 
-    private bool reserve(ulong id)
+    private bool reserve(ulong id, UserSession session)
     {
         synchronized (this)
         {
             if (id in reserved) return false;
-            reserved[id] = true;
+            reserved[id] = session;
             return true;
         }
     }
@@ -61,7 +63,11 @@ final class RealmUser
     {
         synchronized (this)
             if (session.outbox.send(entryComplete()))
+            {
                 online[session.name.toLower] = session;
+                if (session.partyPeer.party) session.partyPeer.party.refresh(session.partyPeer);
+                session.visiblePlayer(session.characterId, session.visit.id);
+            }
     }
 
     private void whisper(UserSession speaker, Whisper request)
@@ -87,13 +93,60 @@ final class RealmUser
         }
     }
 
+    private void handleParty(UserSession session, Packet packet)
+    {
+        auto request = readPartyRequest(packet);
+        synchronized (this)
+        {
+            if (online.get(session.name.toLower, null) !is session) return;
+            auto p = session.partyPeer;
+            if (packet.opcode == groupInvite)
+            {
+                auto target = online.get(request.name.toLower, null);
+                Party.invite(p, target ? target.partyPeer : null, request.name,
+                    !request.realm.length || request.realm.toLower == realm.name.toLower);
+            }
+            else if (packet.opcode == groupResponse)
+                Party.respond(p, request.group, request.flag);
+            else if (p.party && p.party.id == request.group)
+                p.party.leave(p, request.flag, LeaveReason.left);
+            updateAssociations();
+        }
+    }
+
+    // A unit ID belongs to one map. Notify only clients that currently see it.
+    private void updateAssociations()
+    {
+        foreach (session; online)
+            foreach (id, ref seen; session.visible)
+                updateAssociation(session, id, seen);
+    }
+
+    private void updateAssociation(UserSession viewer, ulong id, ref SeenPlayer seen)
+    {
+        auto owner = reserved.get(id, null);
+        auto group = owner && owner.partyPeer ? owner.partyPeer.party : null;
+        ulong current = group && group.formed ? group.id : 0;
+        if (current != seen.group)
+        {
+            viewer.send(unitParty(seen.unit, current));
+            seen.group = current;
+        }
+    }
+
     private void unpublish(UserSession session, bool releaseCharacter = false)
     {
         synchronized (this)
         {
             auto holder = session.name.toLower in online;
             if (holder && *holder is session) online.remove(session.name.toLower);
-            if (releaseCharacter) reserved.remove(session.characterId);
+            session.visible = null;
+            if (releaseCharacter)
+            {
+                if (session.partyPeer) Party.disconnected(session.partyPeer);
+                reserved.remove(session.characterId);
+                updateAssociations();
+            }
         }
     }
 
@@ -113,6 +166,8 @@ final class RealmUser
     }
 }
 
+private struct SeenPlayer { uint unit; ulong group; }
+
 /// The realm socket and its key stay with the account across character visits.
 private final class UserSession : UserEndpoint
 {
@@ -124,6 +179,8 @@ private final class UserSession : UserEndpoint
     ulong key;
     WorldOutbox outbox;
     WorldVisit visit;
+    PartyPeer partyPeer;
+    SeenPlayer[ulong] visible;
     ulong characterId;
     string name;
     ulong instanceId;
@@ -158,15 +215,21 @@ private final class UserSession : UserEndpoint
 
     private void inWorld(Packet packet)
     {
+        auto inner = packet;
         if (packet.opcode == 0x038c)
         {
             ubyte tag;
-            auto inner = openTagged(packet.body, tag);
+            inner = openTagged(packet.body, tag);
             if (tag == realmTag && inner.opcode == chatWhisper)
             {
                 user.whisper(this, readWhisper(inner.body));
                 return;
             }
+        }
+        if (inner.opcode == groupInvite || inner.opcode == groupResponse || inner.opcode == groupLeave)
+        {
+            user.handleParty(this, inner);
+            return;
         }
         auto event = visit.input(packet);
         if (event == MapEvent.portal)
@@ -212,7 +275,7 @@ private final class UserSession : UserEndpoint
 
     private void selectCharacter(ulong id)
     {
-        if (id && user.reserve(id))
+        if (id && user.reserve(id, this))
         {
             characterId = id;
             scope (failure) leaveWorld();
@@ -220,6 +283,7 @@ private final class UserSession : UserEndpoint
                 if (c.id == id && c.option.canSpawn)
                 {
                     name = c.choices.name;
+                    partyPeer = new PartyPeer(c, &send);
                     InstanceRoute route;
                     auto slot = reserveDestination(characters.inPrivateInstance(id), route);
                     scope (exit) slot.close();
@@ -232,6 +296,19 @@ private final class UserSession : UserEndpoint
             leaveWorld();
         }
         outbox.send(selectionUnavailable());
+    }
+
+    override void visiblePlayer(ulong id, uint unit)
+    {
+        synchronized (user)
+        {
+            if (unit)
+            {
+                visible[id] = SeenPlayer(unit);
+                user.updateAssociation(this, id, visible[id]);
+            }
+            else visible.remove(id);
+        }
     }
 
     override void send(ubyte[] frame) { outbox.send(frame); }
@@ -339,6 +416,7 @@ private final class UserSession : UserEndpoint
     override void saveLocation(CharacterLocation location)
     {
         persistence.saveLocation(account, user.realm.id, characterId, location);
+        synchronized (user) partyPeer.info.character.location = location;
     }
 
     override bool saveDeath()
@@ -366,6 +444,7 @@ private final class UserSession : UserEndpoint
     override void revive(CharacterLocation location)
     {
         persistence.revive(account, user.realm.id, characterId, location);
+        synchronized (user) partyPeer.info.character.location = location;
     }
 
     override Pickup collect(GroundLoot drop)
@@ -383,6 +462,7 @@ private final class UserSession : UserEndpoint
             instanceId = 0;
             notifyArrival = false;
             visit = null;
+            partyPeer = null;
             characterId = 0;
             name = null;
         }

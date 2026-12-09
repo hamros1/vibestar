@@ -71,6 +71,7 @@ final class SimulationVisit : WorldVisit
             case PeerAction.appeared:
                 host.send(playerUnitCreate(other, LocalRealm.id));
                 host.send(unitPathType(other));
+                host.visiblePlayer(other.character.id, other.id);
                 if (!other.health) host.send(unitDeathState(other.id));
                 break;
             case PeerAction.moved:
@@ -78,6 +79,7 @@ final class SimulationVisit : WorldVisit
                     host.send(frame);
                 break;
             case PeerAction.disappeared:
+                host.visiblePlayer(other.character.id, 0);
                 host.send(unitDestroyed(other.id));
                 break;
         }

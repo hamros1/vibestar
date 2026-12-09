@@ -988,6 +988,87 @@ class AuthSmokeTest(unittest.TestCase):
             self.assert_chat_received(a, "Still here", bravo, bid)
             self.roster(c, {charlie[0]: ((0, 0, 0), START_YAW, 0)})
 
+    def assert_party_profile(self, b, record):
+        char_id, name, sex, race, cls, faction, level, path, bones = record
+        self.assertEqual(b.read_wide(), name)
+        self.assertEqual([b.read(w) for w in (14, 14, 14, 2, 7, 7, 3)],
+                         [faction, race, cls, sex, level, level, path])
+        b.read(17 + 16 + 5 * 24 + 78 + 32 + 12 * 16)
+        self.assertEqual(b.read(14), 1)
+        b.read(15)
+        self.assertEqual((b.read(32), b.read(32), b.read(1)), (3460, 1, 1))
+        self.assertEqual(b.read(96), 0)
+
+    def party_invite(self, sender, target, members, target_name):
+        sender.send(0x416, wide(target_name) + wide(""))
+        op, body = target.receive()
+        self.assertEqual(op, 0x41f)
+        bits = BitFields(body)
+        group = bits.read(64)
+        self.assertGreater(group, 0)
+        self.assertEqual((bits.read(64), bits.read(32)), (0, len(members)))
+        for record in members:
+            self.assert_party_profile(bits, record)
+        self.assertLess(bits.size - bits.offset, 8)
+        self.assert_invite_result(sender, group, target_name, 0)
+        return group
+
+    def assert_invite_result(self, client, group, name, result):
+        op, body = client.receive()
+        self.assertEqual(op, 0x41d)
+        b = BitFields(body)
+        self.assertEqual((b.read(64), b.read_wide(), b.read(5)), (group, name, result))
+
+    def assert_party_roster(self, client, group, me, records):
+        op, body = client.receive()
+        self.assertEqual(op, 0x427)
+        b = BitFields(body)
+        self.assertEqual((b.read(14), b.read(64), b.read(64)), (1, me[0], group))
+        self.assertEqual((b.read(32), b.read(32), b.read(32)), (1, len(records), 5))
+        b.read(12)
+        for i, record in enumerate(records, 1):
+            self.assertEqual((b.read(14), b.read(64)), (1, record[0]))
+            self.assertEqual(b.read(32), 0x2006 if i == 1 else 0x2000)
+            self.assert_party_profile(b, record)
+            self.assertEqual(b.read(32), i)
+        self.assertEqual((b.read(14), b.read(64), b.read(14), b.read(32)), (1, records[0][0], 1, 0))
+        self.assertLess(b.size - b.offset, 8)
+
+    def assert_associations(self, client, group, units):
+        frames = [client.receive() for _ in units]
+        self.assertCountEqual(frames, [(0x936, struct.pack("<IQ", u, group)) for u in units])
+
+    def test_party_invite_roster_and_leave(self):
+        self.create_account("bravo@example.test", PASSWORD)
+        with self.world_session() as a, self.world_session("bravo@example.test", PASSWORD) as b:
+            self.create(a, "Alpha Pilot")
+            self.create(b, "Bravo Pilot")
+            alpha, = self.roster(a)[0]
+            bravo, = self.roster(b)[0]
+            aid = self.assert_arrival(a, alpha)
+            bid = self.assert_arrival(b, bravo)
+            for client in (a, b):
+                self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            self.assert_peer_appears(a, bid, bravo)
+            self.assert_peer_appears(b, aid, alpha)
+            a.send(0x416, wide("Unknown Pilot") + wide(""))
+            self.assert_invite_result(a, 0, "Unknown Pilot", 5)
+            group = self.party_invite(a, b, [alpha], bravo[1])
+            b.send(0x41a, struct.pack("<QB4x", group, 0), map_message=True)
+            self.assert_invite_result(a, group, bravo[1], 1)
+            new_group = self.party_invite(a, b, [alpha], bravo[1])
+            self.assertNotEqual(group, new_group)
+            b.send(0x41a, struct.pack("<QB4x", group, 1))  # stale response
+            b.send(0x41a, struct.pack("<QB4x", new_group, 1))
+            self.assert_invite_result(a, new_group, bravo[1], 2)
+            for client, me in ((a, alpha), (b, bravo)):
+                self.assert_party_roster(client, new_group, me, [alpha, bravo])
+                self.assert_associations(client, new_group, [aid, bid])
+            b.send(0x42b, struct.pack("<QB", new_group, 0))
+            for client, reason in ((b, 3), (a, 4)):
+                self.assertEqual(client.receive(), (0x42d, struct.pack("<QB", new_group, reason)))
+                self.assert_associations(client, 0, [aid, bid])
+
     def test_realm_whisper(self):
         def fails(client, slot, name, **options):
             send_whisper(client, slot, name, "Private message", **options)

@@ -99,6 +99,10 @@ final class RemoteVisit : WorldVisit
             switch (event.opcode)
             {
                 case Message.frame: host.send(event.body); continue;
+                case Message.visiblePlayer:
+                    auto player = unpack!VisiblePlayer(event.body);
+                    host.visiblePlayer(player.characterId, player.unitId);
+                    continue;
                 case Message.arrived: host.arrived(); break;
                 case Message.location: host.saveLocation(unpack!CharacterLocation(event.body)); break;
                 case Message.revive: host.revive(unpack!CharacterLocation(event.body)); break;
