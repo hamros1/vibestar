@@ -4,6 +4,7 @@
     "targetType": "executable",
     "targetPath": "bin",
     "sourcePaths": [],
+    "stringImportPaths": ["data"],
     "importPaths": ["source"],
     "configurations": [
         {

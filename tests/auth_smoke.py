@@ -71,7 +71,11 @@ KITS = {
 }
 
 
+INNATES = {1: (30828, 46867), 2: (31779, 47866), 3: (38012, 58586),
+           4: (46615, 69450), 5: (30075, 46073), 7: (31213, 47273)}
 LEVEL_FOUR = {1: 18359, 2: 27002, 3: 28756, 4: 26038, 5: 23183, 7: 20718}
+LEVEL_FIVE = {1:(19778,33802), 2:(25951,41756), 3:(19136,32936),
+              4:(25692,41496), 5:(32336,48584), 7:(30666,46690)}
 
 DEFAULT_TEMPLATES = [1, 467, 468, 469, 470, 471, 472, 479, 480, 484, 485, 486, 487]
 
@@ -202,6 +206,7 @@ def send_whisper(client, slot, target, text, realm="", account=False, tag=0x0b):
 class WorldClient:
     def __init__(self, peer, stream, key):
         self.peer, self.stream, self.key = peer, stream, key
+        self.combat = {}
 
     def send(self, opcode, body=b"", *, nested=False, map_message=False):
         if nested or map_message:
@@ -213,7 +218,14 @@ class WorldClient:
         self.peer.sendall(client_frame(opcode, body, self.key))
 
     def receive(self):
-        return read_envelope(self.stream, 0x3dc, self.key)
+        # Combat notifications can interleave with a solicited reply.
+        while True:
+            op, body = read_envelope(self.stream, 0x3dc, self.key)
+            if op != 0x89a:
+                return op, body
+            unit, enabled = struct.unpack("<IB", body)
+            assert unit and enabled in (0, 1)
+            self.combat[unit] = bool(enabled)
 
     def __call__(self, opcode, body=b"", **options):
         self.send(opcode, body, **options)
@@ -646,6 +658,8 @@ class AuthSmokeTest(unittest.TestCase):
             bound = list(learned if bindings is None else bindings)
             if level >= 4:
                 learned += (LEVEL_FOUR[cls],)
+            if level >= 5:
+                learned += (LEVEL_FIVE[cls][0],)
             for slot, base in enumerate(bound):
                 if base:
                     op, body = client.receive()
@@ -654,14 +668,23 @@ class AuthSmokeTest(unittest.TestCase):
                                      (0x111, (learned.index(base) << 48) | unit, 0, base, 4, slot))
             op, body = client.receive()
             r = BitFields(body).read
+            self.assertEqual((op, r(64), r(64), r(18), r(9), r(32)),
+                             (0x111, (12 << 48) | unit, 0, INNATES[cls][0], 4, 12))
+            op, body = client.receive()
+            r = BitFields(body).read
             self.assertEqual((op, r(32)), (0x1a0, len(learned)))
             for base in learned:
                 self.assertEqual((r(18), r(4), r(3)), (base, 1, 0))
+            if (cls == 3 and level >= 4) or (cls == 5 and level >= 5):
+                op, body = client.receive()
+                r = BitFields(body).read
+                self.assertEqual((op, r(18), r(32)), (0x914, 44641 if cls == 3 else 48584, 2))
             op, body = client.receive()
             r = BitFields(body).read
             self.assertEqual((op, r(3), r(2), r(6), r(6)), (0x19d, 0, 1, 1, 8))
             for slot, base in enumerate(bound + [0] * (8 - len(bound))):
                 self.assertEqual((r(4), r(9), r(32), r(32)), (4 if base else 0, 4 if base else 300, slot, base))
+            self.assertEqual(client.receive(), (0x19f, b"\0"))
         return unit
 
     def assert_peer_appears(self, client, unit, record, position=START_POSITION, yaw=START_YAW,
@@ -1314,6 +1337,110 @@ class AuthSmokeTest(unittest.TestCase):
                         else:
                             self.assertIn(op, (0x804, 0x935, 0x937))
 
+    def test_native_innates(self):
+        templates = {1: 467, 2: 479, 3: 469, 4: 484, 5: 471, 7: 486}
+        cooldown_ms = {1: 60000, 2: 60000, 3: 30000, 4: 30000, 5: 25000, 7: 500}
+        mysql((ROOT / "sql/local_training_target.sql").read_text(), self.database)
+        x, y, z = START_POSITION
+        mysql(f"UPDATE creature_spawn SET x={x-3*math.sin(START_YAW)},y={y},z={z-3*math.cos(START_YAW)} WHERE id=2", self.database)
+        self.stop()
+        self.start()
+
+        def wait_for(opcode):
+            for _ in range(80):
+                op, body = client.receive()
+                if op == opcode:
+                    return BitFields(body).read
+                self.assertNotEqual(op, 0x7fc, f"unexpected cast failure: {body.hex()}")
+            self.fail(f"missing opcode {opcode:x}")
+
+        def cast(slot, sequence):
+            client.send(0x9a, struct.pack("<IHIB", sequence, slot, target, 1), map_message=True)
+
+        def power(expected):
+            r = wait_for(0x935)
+            self.assertEqual((r(32), r(5), r(32)), (me, KITS[cls][3], float_bits(expected)))
+
+        for cls, (_base, spell) in INNATES.items():
+            with self.subTest(cls=cls):
+                account = f"innate{cls}@example.test"
+                self.create_account(account, PASSWORD)
+                with self.world_session(account) as client:
+                    result, _ = self.create(client, "Innate " + ("One","Two","Three","Four","Five","Six","Seven")[cls-1],
+                                            creation_id=templates[cls])
+                    self.assertEqual(result, 3)
+                    record, = self.roster(client)[0]
+                    me = self.assert_arrival(client, record)
+                    self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
+                    target = wait_for(0x262)(32)
+                    self.assertEqual(client(0x16f, b"\x02", map_message=True), (0x19f, b"\0"))
+                    if cls == 3:
+                        cast(12, 1)
+                        r = wait_for(0x7fc)
+                        self.assertEqual((r(32), r(18), r(9)), (1, spell, 0x3c))
+                        cast(0, 2)
+                        power(1)
+                        self.assertTrue(client.combat[me])
+                    elif cls == 4:
+                        cast(1, 2)
+                        power(2)
+
+                    cast(12, 3)
+                    self.assertEqual(wait_for(0x7fd)(32), 3)
+                    seen_buff = seen_cooldown = False
+                    while not (seen_buff and seen_cooldown):
+                        op, body = client.receive()
+                        self.assertNotEqual(op, 0x7fc)
+                        r = BitFields(body).read
+                        if op == 0x804:
+                            self.assertEqual((r(3), r(18), r(32), r(32)), (1, spell, spell, cooldown_ms[cls]))
+                            seen_cooldown = True
+                        elif op == 0x80f:
+                            self.assertEqual(r(32), 1)
+                            self.assertGreater(r(32), 0)
+                            self.assertEqual(r(32), me)
+                            seen_buff = True
+
+                    cast(12, 4)
+                    # Energize may have replenished the actuators in this interval.
+                    if cls == 4:
+                        power(4)
+                    r = wait_for(0x7fc)
+                    self.assertEqual((r(32), r(18), r(9)), (4, spell, 15))
+                    if cls == 2:
+                        power(10)
+                    elif cls == 3:
+                        power(2)
+                    elif cls in (1, 5, 7):
+                        cast(0, 5)
+                        if cls == 7:
+                            power(75)
+                        if cls == 5:
+                            r = wait_for(0x8f5)
+                            self.assertEqual((r(32), r(1)), (me, 0))
+                        r = wait_for(0x247)
+                        self.assertEqual((r(6), r(32)), (3, {1: 9, 5: 25, 7: 14}[cls]))
+
+    def until(self, client, opcode):
+        for _ in range(120):
+            op, body = client.receive()
+            if op == opcode:
+                return body
+            self.assertNotEqual(op, 0x7fc, f"cast failed: {body.hex()}")
+        self.fail(f"missing opcode {opcode:x}")
+
+    def bind(self, client, slots):
+        fields = BitFields()
+        fields.write(12, 4)
+        for base in [*slots, *([0] * (12-len(slots)))]:
+            fields.write(base, 32)
+        fields.write(0, 15)
+        client.send(0xb1, fields.bytes(), map_message=True)
+
+    def spawn_practice_units(self, client):
+        self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
+        return [struct.unpack_from("<I", self.until(client, 0x262))[0] for _ in range(2)]
+
     def test_level_four_class_unlocks(self):
         for fixture in ("local_practice_bot", "local_training_target"):
             mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
@@ -1324,26 +1451,6 @@ class AuthSmokeTest(unittest.TestCase):
               "UPDATE creature_spawn SET x=0,y=0,z=-3 WHERE id=3", self.database)
         templates = {1:467, 2:479, 3:469, 4:484, 5:471, 7:486}
         spells = {1:32128, 2:42814, 3:44641, 4:41843, 5:38803, 7:34756}
-
-        def until(client, opcode):
-            for _ in range(120):
-                op, body = client.receive()
-                if op == opcode:
-                    return body
-                self.assertNotEqual(op, 0x7fc, f"cast failed: {body.hex()}")
-            self.fail(f"missing opcode {opcode:x}")
-
-        def bind(client, slots):
-            fields = BitFields()
-            fields.write(12, 4)
-            for base in [*slots, *([0] * (12-len(slots)))]:
-                fields.write(base, 32)
-            fields.write(0, 15)
-            client.send(0xb1, fields.bytes(), map_message=True)
-
-        def spawn(client):
-            self.assertEqual(client(0xf2, struct.pack("<H", 5966), map_message=True), (0x61, b""))
-            return [struct.unpack_from("<I", until(client, 0x262))[0] for _ in range(2)]
 
         for cls, base in LEVEL_FOUR.items():
             with self.subTest(cls=cls):
@@ -1362,59 +1469,189 @@ class AuthSmokeTest(unittest.TestCase):
                     record, = self.roster(client, {character:(pos,0,5966)})[0]
                     self.assertEqual(record[6], 3)
                     self.assert_arrival(client, record, position=pos, yaw=0, xp=2859)
-                    dummy, bot = spawn(client)
-                    bind(client, [base])  # fails even in an unlocked slot at level three
-                    r = BitFields(until(client, 0x19d)).read
+                    dummy, bot = self.spawn_practice_units(client)
+                    self.bind(client, [base])  # fails even in an unlocked slot at level three
+                    r = BitFields(self.until(client, 0x19d)).read
                     self.assertEqual((r(3), r(2), r(6)), (0,1,3))
                     client.send(0x9a, struct.pack("<IHIB", 1, 0, bot, 1), map_message=True)
-                    r = BitFields(until(client, 0x1a0)).read
+                    r = BitFields(self.until(client, 0x1a0)).read
                     self.assertEqual(r(32), 4)
                     for learned in (*KITS[cls][-1], base):
                         self.assertEqual((r(18),r(4),r(3)), (learned,1,0))
                     time.sleep(1.4)
                     slots = [*KITS[cls][-1],base]
-                    bind(client, slots)
-                    until(client, 0xb2)
-                    until(client, 0x19d)
+                    self.bind(client, slots)
+                    self.until(client, 0xb2)
+                    self.until(client, 0x19d)
                 self.stop()
                 self.start()
                 with self.world_session(account) as client:
                     record, = self.roster(client, {character:(pos,0,5966)})[0]
                     self.assertEqual(record[6], 4)
                     me = self.assert_arrival(client, record, position=pos, yaw=0, xp=2860, bindings=slots)
-                    dummy, bot = spawn(client)
+                    dummy, bot = self.spawn_practice_units(client)
                     if cls == 5:
                         client.send(0x9a, struct.pack("<IHIB", 8, 3, dummy, 1), map_message=True)
-                        r = BitFields(until(client, 0x7fc)).read
+                        r = BitFields(self.until(client, 0x7fc)).read
                         self.assertEqual((r(32),r(18),r(9)), (8,38803,0x42))
-                        send_say(client, 2, "!stealth")
-                        self.assertEqual(until(client, 0x8f5), struct.pack("<IB", me, 1))
-                        until(client, 0x80f)
-                        self.assert_chat_accepted(client, 2, record[1], me)
+                        client.send(0x4db, struct.pack("<HIB", 12, me, 1), map_message=True)
+                        self.assertEqual(self.until(client, 0x8f5), struct.pack("<IB", me, 1))
+                        self.until(client, 0x80f)
+
                     client.send(0x9a, struct.pack("<IHIB", 9, 3, dummy, 1), map_message=True)
                     if cls == 2:
-                        r = BitFields(until(client, 0x262)).read
+                        r = BitFields(self.until(client, 0x262)).read
                         pet = r(32)
                         self.assertEqual((r(6),r(18),r(32)), (24,42683,me))
                         client.send(0x185, struct.pack("<I", dummy), map_message=True)
-                    r = BitFields(until(client, 0x7ff)).read
+                    r = BitFields(self.until(client, 0x7ff)).read
                     self.assertTrue(r(32))
                     self.assertEqual(r(18), spells[cls])
                     if cls == 2:
-                        r = BitFields(until(client, 0x247)).read
+                        r = BitFields(self.until(client, 0x247)).read
                         self.assertEqual((r(6),r(32)), (3,20))
                     elif cls == 5:
-                        until(client, 0x7fe)
+                        self.until(client, 0x7fe)
                         time.sleep(.6)
                         client.send(0x9a, struct.pack("<IHIB", 10, 0, dummy, 1), map_message=True)
-                        self.assertEqual(until(client, 0x8f5), struct.pack("<IB", me, 0))
-                        r = BitFields(until(client, 0x247)).read
+                        self.assertEqual(self.until(client, 0x8f5), struct.pack("<IB", me, 0))
+                        r = BitFields(self.until(client, 0x247)).read
                         self.assertEqual((r(6),r(32)), (3,30))
                     else:
                         client.peer.settimeout(6)
-                        r = BitFields(until(client, 0x247)).read
+                        r = BitFields(self.until(client, 0x247)).read
                         self.assertEqual(r(6), 3)
                         self.assertGreater(r(32), 0)
+
+    def test_level_five_class_unlocks(self):
+        for fixture in ("local_practice_bot", "local_training_target"):
+            mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
+        mysql("UPDATE creature_template SET health=1 WHERE id=50868;"
+              "UPDATE creature_template SET health=5000 WHERE id=75108;"
+              "INSERT INTO creature_kill_xp VALUES (50868,1);"
+              "DELETE FROM creature_loot_template WHERE template_id=50868;"
+              "UPDATE creature_spawn SET x=0,y=0,z=-4 WHERE id IN (2,3)", self.database)
+        templates = {1:467, 2:479, 3:469, 4:484, 5:471, 7:486}
+
+        for cls, (base, spell) in LEVEL_FIVE.items():
+            with self.subTest(cls=cls):
+                self.stop()
+                mysql("UPDATE creature_spawn SET z=-4 WHERE id=3", self.database)
+                self.start()
+                account = f"five{cls}@example.test"
+                self.create_account(account, PASSWORD)
+                pos = (0, 0, 0)
+                slots = [*KITS[cls][-1], LEVEL_FOUR[cls], base]
+                with self.world_session(account) as client:
+                    result, character = self.create(client, "Five " + ("One","Two","Three","Four","Five","Six","Seven")[cls-1],
+                                                    creation_id=templates[cls])
+                    self.assertEqual(result, 3)
+                    mysql(f"INSERT INTO character_experience VALUES ({character},4319);"
+                          f"INSERT INTO character_locations VALUES ({character},3460,5966,0,0,0,0)", self.database)
+                    record, = self.roster(client, {character:(pos,0,5966)})[0]
+                    self.assertEqual(record[6], 4)
+                    self.assert_arrival(client, record, position=pos, yaw=0, xp=4319)
+                    _, bot = self.spawn_practice_units(client)
+                    self.bind(client, [base])
+                    r = BitFields(self.until(client, 0x19d)).read
+                    self.assertEqual((r(3), r(2), r(6)), (0,1,3))
+                    client.send(0x9a, struct.pack("<IHIB", 1, 0, bot, 1), map_message=True)
+                    r = BitFields(self.until(client, 0x1a0)).read
+                    self.assertEqual(r(32), 5)
+                    for learned in slots:
+                        self.assertEqual((r(18),r(4),r(3)), (learned,1,0))
+                    time.sleep(1.4)
+                    self.bind(client, slots)
+                    self.until(client, 0xb2)
+                    self.until(client, 0x19d)
+
+                self.stop()
+                mysql("UPDATE creature_spawn SET z=-60 WHERE id=3", self.database)
+                self.start()
+                with self.world_session(account) as client:
+                    record, = self.roster(client, {character:(pos,0,5966)})[0]
+                    self.assertEqual(record[6], 5)
+                    me = self.assert_arrival(client, record, position=pos, yaw=0, xp=4320, bindings=slots)
+                    dummy, _ = self.spawn_practice_units(client)
+                    def cast(slot):
+                        client.send(0x9a, struct.pack("<IHIB", 40+slot, slot, dummy, 1), map_message=True)
+                    def power(value):
+                        r = BitFields(self.until(client, 0x935)).read
+                        self.assertEqual((r(32),r(5),r(32)), (me,KITS[cls][3],float_bits(value)))
+
+                    if cls in (1,3,4,7):
+                        cast(4)
+                        r = BitFields(self.until(client, 0x7fc)).read
+                        self.assertEqual((r(32),r(18),r(9)), (44,spell,0x33 if cls in (1,3) else 0x97))
+                    if cls == 1:
+                        for value in (180,360):
+                            cast(0)
+                            power(value)
+                            time.sleep(.8)
+                    elif cls == 3:
+                        for value in (1,2,3):
+                            cast(0)
+                            power(value)
+                    elif cls in (4,7):
+                        # Discharge has three pulses, Quick Draw has four.
+                        cast(0)
+                        if cls == 4:
+                            self.until(client, 0x7fe)
+                            time.sleep(.1)
+                            cast(0)
+                        self.until(client, 0x80f)
+                        self.until(client, 0x7fe)
+                        time.sleep(.2)
+
+                    cast(4)
+                    self.assertEqual(struct.unpack_from("<I", self.until(client, 0x7fd))[0], 44)
+                    r = BitFields(self.until(client, 0x7ff)).read
+                    cast_id, actual_spell = r(32), r(18)
+                    if cls == 1 and actual_spell == 79695:  # Swiftness
+                        r = BitFields(self.until(client, 0x7ff)).read
+                        cast_id, actual_spell = r(32), r(18)
+                    self.assertGreater(cast_id, 0)
+                    self.assertEqual(actual_spell, spell)
+                    if cls == 2:
+                        self.until(client, 0x80f)
+                        power(5)
+                    else:
+                        r = BitFields(self.until(client, 0x247)).read
+                        self.assertEqual((r(6),r(32)), (3,{1:58,3:139,4:94,5:153,7:145}[cls]))
+
+    def test_volatile_injection_party(self):
+        self.create_account("party@example.test", PASSWORD)
+        with self.world_session() as caster, self.world_session("party@example.test", PASSWORD) as ally:
+            result, character = self.create(caster, "Party Engineer", creation_id=468)
+            self.assertEqual(result, 3)
+            self.assertEqual(self.create(ally, "Party Medic", creation_id=470)[0], 3)
+            mysql(f"INSERT INTO character_experience VALUES ({character},6280)", self.database)
+            engineer, = self.roster(caster)[0]
+            medic, = self.roster(ally)[0]
+            self.assertEqual(engineer[6], 6)
+            source = self.assert_arrival(caster, engineer, xp=6280)
+            target = self.assert_arrival(ally, medic)
+            for client in (caster, ally):
+                self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            self.assert_peer_appears(caster, target, medic)
+            self.assert_peer_appears(ally, source, engineer)
+            group = self.party_invite(caster, ally, [engineer], medic[1])
+            ally.send(0x41a, struct.pack("<QB4x", group, 1))
+            self.assert_invite_result(caster, group, medic[1], 2)
+            for client, me in ((caster, engineer), (ally, medic)):
+                self.assert_party_roster(client, group, me, [engineer, medic])
+                self.assert_associations(client, group, [source, target])
+            self.bind(caster, [25951])
+            self.until(caster, 0x19d)
+            caster.send(0x9a, struct.pack("<IHIB", 1, 0, 0, 1), map_message=True)
+            for client in (caster, ally):
+                recipients = []
+                for _ in range(2):
+                    r = BitFields(self.until(client, 0x80f)).read
+                    self.assertEqual(r(32), 1)
+                    self.assertGreater(r(32), 0)
+                    recipients.append(r(32))
+                self.assertCountEqual(recipients, [source, target])
 
     def test_stalker_training_combat(self):
         seed = (ROOT / "sql/local_training_target.sql").read_text()

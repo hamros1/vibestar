@@ -29,6 +29,7 @@ interface VisitHost
     void saveLocation(CharacterLocation location);
     bool saveDeath();
     void saveActionSet(ActionSet set);
+    ulong[] partyCharacters();
     void revive(CharacterLocation location);
     LevelChange[] requestQuest(QuestCommand command);
     LevelChange[] reportKill(CreatureKill kill);

@@ -87,7 +87,12 @@ uint readActionSet(Packet packet, uint classId, uint level, out ActionSet set)
 private ulong abilityGuid(uint player, uint classId, uint base) @safe
 {
     foreach (i, ref ability; kitFor(classId).abilities)
-        if (ability.base == base) return (cast(ulong)i << 48) | player;
+        if (ability.base == base)
+        {
+            // Reserve the innate item's GUID even as the book grows beyond twelve abilities.
+            auto index = i < innateSlot ? i : i + 1;
+            return (cast(ulong)index << 48) | player;
+        }
     assert(false, "Unknown ability in action set");
 }
 
@@ -131,9 +136,39 @@ ubyte[] abilityBook(uint classId, uint level)
     return encodeFrame(0x1a0, book.bytes);
 }
 
+ubyte[][] learnedAbilities(uint classId, uint previous, uint level)
+{
+    ubyte[][] frames;
+    auto kit = kitFor(classId);
+    if (!kit) return frames;
+    foreach (ref ability; kit.abilities)
+    {
+        if (ability.requiredLevel <= previous || ability.requiredLevel > level) continue;
+        if (!frames.length) frames ~= abilityBook(classId, level);
+        if (ability.charges) frames ~= abilityCharges(ability.spell, ability.charges);
+    }
+    return frames;
+}
+
 ubyte[][] starterActionBar(uint player, uint classId, uint level, ActionSet set)
 {
-    return abilityItems(player, classId, ActionSet.init, set) ~ [abilityBook(classId, level), actionBar(set)];
+    BitWriter item;
+    writeItem(item, (ulong(innateSlot) << 48) | player, kitFor(classId).innate.base, 4, innateSlot);
+    return abilityItems(player, classId, ActionSet.init, set) ~
+        [encodeFrame(0x111, item.bytes)] ~ learnedAbilities(classId, 0, level) ~ [actionBar(set), startingStance()];
+}
+
+ubyte[] startingStance()
+{
+    return encodeFrame(0x19f, [ubyte(0)]); // index zero in Class.tbl
+}
+
+ubyte[] combatState(uint player, bool fighting)
+{
+    BitWriter b;
+    b.put!32(player);
+    b.put!1(fighting);
+    return encodeFrame(0x89a, b.bytes);
 }
 
 ubyte[] castFailed(uint clientId, CastResult result, uint spell)
@@ -217,6 +252,14 @@ ubyte[] playerHealthChanged(uint unit, uint health)
     b.put!32(health);
     b.put!18(0);
     return encodeFrame(0x92f, b.bytes);
+}
+
+ubyte[] abilityCharges(uint spell, uint remaining)
+{
+    BitWriter b;
+    b.put!18(spell);
+    b.put!32(remaining);
+    return encodeFrame(0x914, b.bytes);
 }
 
 ubyte[] abilityCooldown(uint spell, uint milliseconds)
@@ -311,7 +354,17 @@ private ubyte[] spellStart(const ref CombatHit hit)
     return encodeFrame(0x7ff, start.bytes);
 }
 
-private ubyte[] spellGo(const ref CombatHit hit, uint stealthEffect = 0)
+private void writeActiveEffect(ref BitWriter go, uint tableId, uint effectId, uint duration)
+{
+    go.put!19(tableId);
+    go.put!32(effectId);
+    go.put!32(0); // delay
+    go.put!32(duration);
+    go.put!2(0);
+    go.put!1(0);
+}
+
+private ubyte[] spellGo(const ref CombatHit hit, InnateBuff buff = InnateBuff.init)
 {
     BitWriter go;
     go.put!32(hit.id);
@@ -324,17 +377,12 @@ private ubyte[] spellGo(const ref CombatHit hit, uint stealthEffect = 0)
         go.put!8(i);
         go.put!8(i == 0 ? 1 : 0);
         go.put!16(1);
-        go.put!4(2);
-        go.put!8(impact.control.id != 0 || stealthEffect != 0);
-        if (impact.control.id || stealthEffect)
-        {
-            go.put!19(stealthEffect ? 83834 : impact.control.tableId);
-            go.put!32(stealthEffect ? stealthEffect : impact.control.id);
-            go.put!32(0); // delay
-            go.put!32(stealthEffect ? uint.max : impact.control.expiresAt - hit.time);
-            go.put!2(0);
-            go.put!1(0);
-        }
+        go.put!4(impact.critical ? 1 : 2);
+        go.put!8(buff.secondEffectId ? 2 : (impact.control.id != 0 || buff.effectId != 0));
+        if (buff.effectId) writeActiveEffect(go, buff.effect, buff.effectId, buff.remainingMs);
+        else if (impact.control.id)
+            writeActiveEffect(go, impact.control.tableId, impact.control.id, cast(uint)(impact.control.expiresAt - hit.time));
+        if (buff.secondEffectId) writeActiveEffect(go, buff.secondEffect, buff.secondEffectId, buff.remainingMs);
     }
     go.put!8(0); // extra positions
     writeTelegraphs(go, hit);
@@ -344,33 +392,57 @@ private ubyte[] spellGo(const ref CombatHit hit, uint stealthEffect = 0)
     return encodeFrame(0x7f4, go.bytes);
 }
 
-ubyte[][] stealthState(uint player, CharacterLocation location, uint castId, uint effect, bool enabled)
+ubyte[][] innateBuffState(uint player, CharacterLocation location, InnateBuff buff, bool enabled)
 {
-    // Build 16042 checks the unit's stealth state separately from its active buffs.
-    BitWriter state;
-    state.put!32(player);
-    state.put!1(enabled);
-    auto toggle = encodeFrame(0x8f5, state.bytes);
+    ubyte[][] frames;
+    if (buff.spell == 38784)
+    {
+        // The stealth prerequisite uses the replicated unit state as well as its buff.
+        BitWriter state;
+        state.put!32(player);
+        state.put!1(enabled);
+        frames ~= encodeFrame(0x8f5, state.bytes);
+    }
     BitWriter b;
     if (!enabled)
     {
-        b.put!32(castId);
+        b.put!32(buff.castId);
         b.put!32(player);
         BitWriter finish;
-        finish.put!32(castId);
-        return [toggle, encodeFrame(0x813, b.bytes), encodeFrame(0x7fe, finish.bytes)];
+        finish.put!32(buff.castId);
+        return frames ~ [ encodeFrame(0x813, b.bytes), encodeFrame(0x7fe, finish.bytes)];
     }
     CombatHit hit;
-    hit.id = castId;
-    hit.spell = 38784;
-    hit.caster = hit.primary = player;
+    hit.id = buff.castId;
+    hit.spell = buff.spell;
+    hit.primary = player;
+    hit.caster = buff.caster ? buff.caster : player;
     hit.origin = hit.destination = location;
     hit.impacts = [Impact(player, 0, 0, location)];
     b.put!32(1);
-    b.put!32(castId);
+    b.put!32(buff.castId);
     b.put!32(player);
     b.put!32(0);
-    return [toggle, spellStart(hit), spellGo(hit, effect), encodeFrame(0x80f, b.bytes)];
+    return frames ~ [ spellStart(hit), spellGo(hit, buff), encodeFrame(0x80f, b.bytes)];
+}
+
+private ubyte[] damageLog(const ref CombatHit hit, const ref Impact impact, uint amount, bool multi)
+{
+    BitWriter damage;
+    damage.put!6(multi ? 6 : 3);
+    damage.put!32(amount);
+    damage.put!32(amount); // before mitigation
+    foreach (i; 0 .. 4) damage.put!32(0); // shield, absorb, overkill, glance
+    damage.put!1(0); // vulnerable
+    damage.put!1(!impact.health && (multi || !impact.multiDamage)); // killed
+    damage.put!1(0); // periodic
+    damage.put!3(hit.school);
+    damage.put!8(8); // damage effect
+    damage.put!32(hit.caster);
+    damage.put!32(impact.target);
+    damage.put!18(hit.spell);
+    damage.put!4(impact.critical ? 1 : 2);
+    return encodeFrame(0x247, damage.bytes);
 }
 
 ubyte[][] abilityHit(const ref CombatHit hit)
@@ -381,21 +453,8 @@ ubyte[][] abilityHit(const ref CombatHit hit)
     foreach (impact; hit.impacts)
     {
         if (hit.spell == 34355 || hit.spell == 38803) continue; // Gate only applies control
-        BitWriter damage;
-        damage.put!6(3); // direct damage
-        damage.put!32(impact.damage);
-        damage.put!32(impact.damage); // before mitigation
-        foreach (i; 0 .. 4) damage.put!32(0); // shield, absorb, overkill, glance
-        damage.put!1(0); // vulnerable
-        damage.put!1(impact.health == 0); // killed
-        damage.put!1(0); // periodic
-        damage.put!3(hit.school);
-        damage.put!8(8); // damage effect
-        damage.put!32(hit.caster);
-        damage.put!32(impact.target);
-        damage.put!18(hit.spell);
-        damage.put!4(2); // normal hit
-        frames ~= encodeFrame(0x247, damage.bytes);
+        frames ~= damageLog(hit, impact, impact.damage, false);
+        if (impact.multiDamage) frames ~= damageLog(hit, impact, impact.multiDamage, true);
         frames ~= healthChanged(impact.target, impact.health);
     }
     if (hit.finish)

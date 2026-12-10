@@ -144,7 +144,22 @@ Use the Ability Builder out of combat to move abilities between unlocked slots. 
 
 World resolves casts against the practice creatures on its clock. A cast or channel can miss if the target leaves its area before impact. Pulse Blast builds Volatility for Electrocute, Telekinetic Strike builds Psi Points for Mind Burst, and Discharge rebuilds Actuators for Gamma Rays. Charged Shot fires when released or when its hold expires. Gate blinks forward on the current plane and saves the destination through User.
 
-Damage uses practice values with zero gear power. Targeting uses creature centers and simplified beam and cone geometry. Terrain collision for Gate, innate stances, interrupt armor, and higher tiers are outside this level-one action-bar implementation.
+Damage uses practice values with zero gear power. Targeting uses creature centers and simplified beam and cone geometry. Terrain collision for Gate, interrupt armor, and higher tiers are outside this level-one action-bar implementation.
+
+### Starting class innates
+
+Use the client’s class innate button or the key bound to **Cast Innate Ability**. The button has its own ability inventory entry, so it leaves all eight editable action slots available. World tracks the active effect and cooldown for the current visit. Both the owner and nearby players receive the buff when it starts, expires, or comes into view.
+
+| Class | Starting innate | Effect on the practice realm | Cooldown |
+| --- | --- | --- | --- |
+| Warrior | Onslaught | Raises outgoing damage by 20% for eight seconds. | 60 s |
+| Engineer | Eradication ExoSuit | Restores 10 Volatility per second for ten seconds. | 60 s |
+| Esper | Spectral Form | Restores one psi point per second for five seconds. Hit a practice creature first to enter combat. | 30 s |
+| Medic | Energize | Refills the four actuators. Spend some with Gamma Rays to see the refill. | 30 s |
+| Stalker | Stealth | Enters stealth. An attack breaks it. Analyze Weakness can mark a target while you remain stealthed. | 25 s |
+| Spellslinger | Spell Surge | Toggles surge. Quick Draw, Charged Shot and Ignite use their surged versions and spend 25 spell power per cast. | 0.5 s |
+
+The practice realm uses the first stance in each class’s build-16042 data. Spell power recovers at five per second. Gear-derived rating and absorption bonuses, higher-level stance choices, and cooldowns across World transfers or logout are outside this implementation.
 
 ### Level-four class unlocks
 
@@ -156,10 +171,27 @@ At 2,860 total XP, the Ability Builder unlocks a fourth action slot and one new 
 | Engineer | Artillerybot | Summon a bot that follows you and fires at your target. Use the same ability again to command a Barrage. |
 | Esper | Concentrated Blade | Spend one of two charges for a delayed strike that awards a psi point on hit. |
 | Medic | Fissure | Place a damaging field in front of you that exposes enemies to increased damage. |
-| Stalker | Analyze Weakness | Use `/say !stealth` out of combat, then mark enemies. Your attacks deal more damage to marked enemies, and killing one refreshes Analyze Weakness. |
+| Stalker | Analyze Weakness | Activate the Stalker innate, then mark enemies. Your attacks deal more damage to marked enemies, and killing one refreshes Analyze Weakness. |
 | Spellslinger | Ignite | Apply an eight-second burn. The final tick deals the most damage. |
 
-Leap uses flat-ground movement. Pet commands and stealth use the practice controls described above.
+Leap uses flat-ground movement. The previous `/say !stealth` practice command also uses the Stalker innate cooldown.
+
+### Level-five class unlocks
+
+At **4,320 total XP**, the fifth action slot opens. The new ability appears in the Ability Builder immediately on level-up and on login for existing level-five or higher characters. Assign it out of combat. An earned ability stays in the book when removed from the bar.
+
+| Class | Ability | How to use it on the local realm |
+| --- | --- | --- |
+| Warrior | Whirlwind | Build 250 Kinetic Energy or activate Onslaught. Channel five physical hits around yourself and gain Swiftness. |
+| Engineer | Volatile Injection | Cast with or without an enemy target. Gain five Volatility per second for ten seconds. Empower and Defense also reach living party members within 25 units in the same zone and instance. |
+| Esper | Reap | At three or more psi points, hit one foe in front of you and build a psi point. |
+| Medic | Atomize | Land a multi-hit, then cast within five seconds to hit nearby foes in front of you and build an actuator. |
+| Stalker | Punish | Strike up to five foes in front of you. A hit restores 30 Suit Power when you have less than 35. The two charges recharge in sequence, one every 15 seconds. |
+| Spellslinger | Flame Burst | Land a critical hit, then cast within five seconds to hit up to five foes in a line. |
+
+For repeatable practice, every fourth damaging impact from a Medic with Atomize learned rolls a multi-hit, and every fourth from a Spellslinger with Flame Burst learned rolls a critical. These fixed rates and the local damage multipliers are practice settings. They can be tested on the Target Dummy with Discharge and Quick Draw.
+
+The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 5`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 8 for party-targeted casts.
 
 ### Stalker combat practice
 

@@ -547,6 +547,15 @@ private final class UserSession : UserEndpoint
         return null;
     }
 
+    override ulong[] partyCharacters()
+    {
+        synchronized (user)
+        {
+            auto group = partyPeer.party;
+            return group && group.formed ? group.characterIds() : null;
+        }
+    }
+
     override LevelChange[] reportKill(CreatureKill kill)
     {
         synchronized (user)

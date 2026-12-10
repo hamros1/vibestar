@@ -53,6 +53,13 @@ final class Party
 
     bool formed() const { return members.length >= 2; }
 
+    ulong[] characterIds() const
+    {
+        ulong[] ids;
+        foreach (p; members) ids ~= p.info.character.id;
+        return ids;
+    }
+
     private MemberInfo[] roster()
     {
         MemberInfo[] list;

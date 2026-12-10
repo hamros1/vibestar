@@ -77,9 +77,12 @@ final class SimulationVisit : WorldVisit
         final switch (action)
         {
             case PeerAction.controlApplied: case PeerAction.controlRemoved: assert(false);
-            case PeerAction.stealthApplied: case PeerAction.stealthRemoved:
-                foreach (frame; stealthState(other.id, other.location, other.stealthCastId,
-                    other.stealthEffectId, action == PeerAction.stealthApplied)) host.send(frame);
+            case PeerAction.innateApplied: case PeerAction.innateRemoved:
+                foreach (frame; innateBuffState(other.id, other.location, other.innateBuff,
+                    action == PeerAction.innateApplied)) host.send(frame);
+                break;
+            case PeerAction.combatChanged:
+                host.send(combatState(other.id, other.fighting));
                 break;
             case PeerAction.relocated:
                 if (other is unit) host.send(endMovementControl());
@@ -89,9 +92,10 @@ final class SimulationVisit : WorldVisit
             case PeerAction.appeared:
                 host.send(playerUnitCreate(other, LocalRealm.id));
                 host.send(unitPathType(other));
-                if (other.stealthCastId)
-                    foreach (frame; stealthState(other.id, other.location, other.stealthCastId,
-                        other.stealthEffectId, true)) host.send(frame);
+                if (other.innateBuff.castId)
+                    foreach (frame; innateBuffState(other.id, other.location, other.innateBuff, true)) host.send(frame);
+                other.showTimedBuffs(&observeBuff);
+                if (other.fighting) host.send(combatState(other.id, true));
                 host.visiblePlayer(other.character.id, other.id);
                 if (!other.health) host.send(unitDeathState(other.id));
                 break;
@@ -154,6 +158,11 @@ final class SimulationVisit : WorldVisit
         }
         else if (inner.opcode == castAtUnit || inner.opcode == castButton)
             handleCast(inner);
+        else if (inner.opcode == 0x16f)
+        {
+            enforce(inner.body.length == 1, "Invalid stance selection");
+            if (kitFor(unit.character.option.classId)) host.send(startingStance());
+        }
         else if (inner.opcode == 0x801)
         {
             enforce(inner.body.length == 6, "Invalid stop cast");
@@ -222,15 +231,11 @@ final class SimulationVisit : WorldVisit
                     (id, previous, level) {
                         host.send(levelChanged(id, level));
                         if (id == unit.id)
-                            if (auto kit = kitFor(unit.character.option.classId))
-                                foreach (ref ability; kit.abilities)
-                                    if (previous < ability.requiredLevel && level >= ability.requiredLevel)
-                                    {
-                                        host.send(abilityBook(kit.classId, level));
-                                        break;
-                                    }
+                            foreach (frame; learnedAbilities(unit.character.option.classId, previous, level))
+                                host.send(frame);
                     },
-                    (id, stat, power) => host.send(resourceChanged(id, stat, power)));
+                    (id, stat, power) => host.send(resourceChanged(id, stat, power)), &observeBuff,
+                    (spell, charges) => host.send(abilityCharges(spell, charges)));
             }
             else if (event == MapEvent.logoutStarted)
                 host.send(logoutCountdown());
@@ -241,8 +246,9 @@ final class SimulationVisit : WorldVisit
             auto line = readSay(inner.body);
             if (line.text == "!stealth")
             {
-                if (!world.enterStealth(unit))
-                    host.send(chatReceived(ChatChannel.system, 0, "", 0, "Stealth requires a living Stalker out of combat."));
+                if (unit.character.option.classId != stalkerClass || world.actionSetStatus(unit) != 1 ||
+                    world.castInnate(unit, CastRequest.init) != CastResult.ok)
+                    host.send(chatReceived(ChatChannel.system, 0, "", 0, "Stealth requires a living Stalker out of combat with the innate ready."));
                 host.send(chatAccepted(line.chatId, unit.character.choices.name, realmName, unit.id));
                 return MapEvent.none;
             }
@@ -309,7 +315,20 @@ final class SimulationVisit : WorldVisit
             world.releaseCharge(unit, base);
             return;
         }
-        auto result = world.castAbility(unit, request, base, &host.reportKill, &host.saveLocation);
+        if (request.slot == innateSlot)
+        {
+            auto result = world.castInnate(unit, request);
+            debug (CombatTrace) stderr.writefln("Innate unit=%s class=%s result=%s", unit.id, unit.character.option.classId, result);
+            if (result != CastResult.ok)
+            {
+                auto kit = kitFor(unit.character.option.classId);
+                host.send(castFailed(request.clientId, result, kit ? kit.innate.spell : 0));
+            }
+            return;
+        }
+        auto abilityToCast = abilityFor(unit.character.option.classId, base, unit.level);
+        auto allies = abilityToCast && abilityToCast.mechanic == Mechanic.injection ? host.partyCharacters() : null;
+        auto result = world.castAbility(unit, request, base, &host.reportKill, &host.saveLocation, allies);
         debug (CombatTrace) stderr.writefln("Cast unit=%s opcode=%04x slot=%s target=%s result=%s",
             unit.id, packet.opcode, request.slot, request.target, result);
         if (result != CastResult.ok)
@@ -325,8 +344,8 @@ final class SimulationVisit : WorldVisit
         {
             if (hit.begin && (unit.id == hit.caster || unit.id == hit.controller) && hit.request.hasClientId)
                 host.send(castConfirmed(hit));
-            foreach (frame; abilityHit(hit)) host.send(frame);
-            if (unit.id == hit.caster && hit.spell == 34718)
+            if (!hit.buffCast) foreach (frame; abilityHit(hit)) host.send(frame);
+            if (unit.id == hit.caster && (hit.spell == 34718 || hit.spell == 34719))
                 foreach (frame; chargeThreshold(hit)) host.send(frame);
         }
         foreach (impact; hit.impacts)
@@ -337,6 +356,11 @@ final class SimulationVisit : WorldVisit
         if (hit.resetCooldown && unit.id == hit.caster) host.send(abilityCooldown(hit.resetCooldown, 0));
         if (hit.finish && hit.cooldown && (unit.id == hit.caster || unit.id == hit.controller))
             host.send(abilityCooldown(hit.controller ? 42814 : hit.spell, hit.cooldown));
+    }
+
+    private void observeBuff(WorldUnit target, InnateBuff buff, bool applied)
+    {
+        foreach (frame; innateBuffState(target.id, target.location, buff, applied)) host.send(frame);
     }
 
     private void observeHealth(uint id, uint health)
@@ -352,7 +376,7 @@ final class SimulationVisit : WorldVisit
             case PeerAction.controlRemoved:
                 host.send(creatureControl(creature.unitId, creature.control, action == PeerAction.controlApplied));
                 break;
-            case PeerAction.stealthApplied: case PeerAction.stealthRemoved:
+            case PeerAction.innateApplied: case PeerAction.innateRemoved: case PeerAction.combatChanged:
             case PeerAction.relocated: assert(false);
             case PeerAction.appeared:
                 host.send(creatureUnitCreate(creature));
