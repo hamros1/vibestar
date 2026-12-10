@@ -1,5 +1,6 @@
 module wildstar.cluster.worker;
 
+import wildstar.world.bag : BagRequest, BagResult;
 import core.time : seconds;
 import std.exception : enforce;
 import std.socket : Socket, SocketShutdown;
@@ -57,6 +58,7 @@ private final class RemoteHost : VisitHost
         catch (Exception) { return false; }
     }
     override ulong[] partyCharacters() { return unpack!(ulong[])(exchange(Message.partyCharacters)); }
+    override BagResult editBag(BagRequest request) { return unpack!BagResult(exchange(Message.bag, pack(request))); }
     override void saveActionSet(ActionSet set) { exchange(Message.actionSet, pack(set)); }
     override LevelChange[] requestQuest(QuestCommand q) { return unpack!(LevelChange[])(exchange(Message.quest, pack(q))); }
     override LevelChange[] reportKill(CreatureKill k) { return unpack!(LevelChange[])(exchange(Message.kill, pack(k))); }

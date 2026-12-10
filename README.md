@@ -191,7 +191,7 @@ At **4,320 total XP**, the fifth action slot opens. The new ability appears in t
 
 For repeatable practice, every fourth damaging impact from a Medic with Atomize learned rolls a multi-hit, and every fourth from a Spellslinger with Flame Burst learned rolls a critical. These fixed rates and the local damage multipliers are practice settings. They can be tested on the Target Dummy with Discharge and Quick Draw.
 
-The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 6`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 8 for party-targeted casts.
+The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 6`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 9, which carries item locations and equipment changes.
 
 ### Level-six tanking and healing
 
@@ -216,7 +216,7 @@ For a two-player check, have an Esper attack the Servicebot and wait for its fir
 
 Run `SOURCE sql/schema.sql` and `SOURCE sql/local_training_target.sql` in the realm database, then restart World. The second fixture places a hostile **Target Dummy** in world 3460, zone 5966 at `(145.397, -881.608, -417.391)`. It can share the area with the friendly Rowsdower.
 
-For Shred, select the dummy and face it within 6.5 units. Each hit deals 25 physical damage and starts a one-second cooldown. For Impale, face up to two enemies within seven units and press 2. World checks a 70-degree cone, spends 35 suit power on a hit and starts a half-second cooldown. With the practice realm’s zero assault power, level-one Impale deals 32 damage from the front or 35 from behind. Nearby players receive the cast and the resulting health changes.
+For Shred, select the dummy and face it within 6.5 units. With the starter weapon alone, each hit deals 25 physical damage and starts a one-second cooldown. For Impale, face up to two enemies within seven units and press 2. World checks a 70-degree cone, spends 35 suit power on a hit and starts a half-second cooldown. With starter equipment, level-one Impale deals 32 damage from the front or 35 from behind. Nearby players receive the cast and the resulting health changes.
 
 The local realm gives a Stalker 100 suit power on world entry or Holocrypt revival and regenerates five per second. The dummy starts at 200 health, survives at one health, and recovers fully after five seconds without a hit.
 
@@ -229,6 +229,12 @@ To test player death, hit the Servicebot once and stay in melee range. From full
 Apply `sql/schema.sql` and `sql/local_practice_bot.sql`, then restart World. The character who lands the killing blow gets one **Broken Gears** drop at the kill site. Use **Vacuum Loot** within 16 units to collect it. The ground drop lasts 60 seconds, independently of the corpse and the next spawn.
 
 User saves pickups in `character_inventory` and sends the saved item IDs, bag slots and stack counts on world entry. Broken Gears stack to 100. If all 16 base bag slots are occupied, a pickup can still fill a partial stack. A drop that cannot fit stays on the ground until it expires.
+
+### Equipping a Servicebot drop
+
+Apply `sql/local_practice_gear.sql` after the Servicebot fixture and restart User and all World workers together. The Servicebot now drops **Remarkable Stalker’s Exanweave Augment** alongside Broken Gears. Any class can equip this build-16042 implant at level 5. Open the character equipment panel and drag the augment from your bag to the implant slot. Drag it back to a bag slot to unequip it.
+
+The implant contributes 20.0475 Assault Power and 20.0475 Support Power on the practice realm. World uses the equipped totals and each ability’s damage, healing or absorption coefficients. A Stalker’s Shred hits the Target Dummy for 27 with the implant and 25 after removing it. A level-six Esper’s Mind Over Body heals for 112 with the implant and 106 without it, before overheal. User saves the item’s GUID and location in MySQL. Entering a private instance or signing back in restores the item and both ratings.
 
 ### Managing bag slots
 

@@ -51,7 +51,7 @@ struct MapRequest
 
 enum MapEvent { none, entered, logoutStarted, left, portal }
 
-enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved, innateApplied, innateRemoved, combatChanged, opponentChanged }
+enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved, innateApplied, innateRemoved, combatChanged, opponentChanged, gearChanged }
 private struct TimedBuff
 {
     InnateBuff buff;
@@ -91,6 +91,8 @@ final class WorldUnit
 {
     const uint id;
     const Character character;
+    private GearPower equipmentPower;
+    GearPower gear() const @safe { return equipmentPower; }
     private uint currentLevel;
     uint level() const @safe { return currentLevel; }
     private CharacterLocation currentLocation;
@@ -369,7 +371,7 @@ final class LocalMap
 
     private GroundLoot[uint] drops;
 
-    private void dropLoot(WorldUnit killer, const ref CreatureSpawn creature)
+    private void dropLoot(WorldUnit killer, const ref CreatureSpawn creature, LootTemplate item)
     {
         import std.uuid : randomUUID;
         GroundLoot drop;
@@ -378,7 +380,7 @@ final class LocalMap
         drop.characterId = killer.character.id;
         drop.claimKey = randomUUID().data;
         drop.location = creature.location;
-        drop.item = creature.loot;
+        drop.item = item;
         drop.expiresAt = simulationTime + 60_000;
         drops[drop.sourceId] = drop;
         updateLootVisibility(killer, drop);
@@ -436,7 +438,7 @@ final class LocalMap
         return ++lastUnit;
     }
 
-    WorldUnit enter(Character character, uint health = WorldUnit.maxHealth)
+    WorldUnit enter(Character character, uint health = WorldUnit.maxHealth, GearPower gear = GearPower.init)
     {
         synchronized (this)
         {
@@ -445,6 +447,7 @@ final class LocalMap
             auto unit = new WorldUnit(this, allocateUnitId(), character);
             enforce(health > 0 && health <= WorldUnit.maxHealth, "Invalid arrival health");
             if (!character.dead) unit.currentHealth = health;
+            unit.equipmentPower = gear;
             units[character.id] = unit;
             return unit;
         }
@@ -1267,21 +1270,31 @@ final class LocalMap
         auto dz = target.location.position[2] - caster.location.position[2];
         auto lateral = dx*cos(caster.location.yaw) - dz*sin(caster.location.yaw);
         double damage = active.hit.spell == 76002 ? 13.69 : ability.amountPerLevel;
+        double assault = active.hit.spell == 76002 ? 0.2566 : ability.assaultRatio;
+        double support = ability.supportRatio;
         final switch (ability.mechanic)
         {
             case Mechanic.rearBonus:
-                if (forwardTo(target.location, caster.location) < 0) damage = 34.573;
+                if (forwardTo(target.location, caster.location) < 0)
+                {
+                    damage = 34.573;
+                    assault = 0.7942;
+                }
                 break;
             case Mechanic.psiFinisher:
                 immutable double[5] values = [13.85, 27.69, 41.54, 55.39, 69.23];
+                immutable double[5] ratios = [0.2595, 0.5195, 0.7788, 1.038, 1.298];
                 damage = values[active.spent - 1];
+                assault = ratios[active.spent - 1];
                 break;
             case Mechanic.chargedShot:
                 auto elapsed = simulationTime - active.started;
                 auto stage = chargeStage(active.hit.spell, elapsed);
+                assault = stage == 3 ? 1.1206 : stage == 2 ? 0.5604 : 0.2428;
                 damage = stage == 3 ? 59.78 : stage == 2 ? 29.90 : 12.95;
                 break;
             case Mechanic.generatorBeam:
+                assault = abs(lateral) <= 2.5 ? 0.3493 : abs(lateral) <= 4 ? 0.2898 : 0.2342;
                 damage = abs(lateral) <= 2.5 ? 11.07 : abs(lateral) <= 4 ? 9.18 : 7.42;
                 break;
             case Mechanic.gammaBeams:
@@ -1294,15 +1307,24 @@ final class LocalMap
                     }
                 if (!beams) return 0;
                 damage *= beams;
+                assault *= beams;
                 break;
             case Mechanic.ignite:
-                if (active.hit.spell == 79171) damage = active.remaining == 1 ? 26.01 : 5.29;
-                else if (active.remaining == 1) damage = 12.18;
+                if (active.hit.spell == 79171)
+                {
+                    damage = active.remaining == 1 ? 26.01 : 5.29;
+                    assault = active.remaining == 1 ? 0.4878 : 0.0993;
+                }
+                else if (active.remaining == 1)
+                {
+                    damage = 12.18;
+                    assault = 0.2286;
+                }
                 break;
             case Mechanic.summon: case Mechanic.analyze: return 0;
             case Mechanic.leap: case Mechanic.blade: case Mechanic.fissure:
             case Mechanic.botShot: case Mechanic.barrage: break;
-            case Mechanic.selectedMelee: return shredDamage;
+            case Mechanic.selectedMelee: return cast(uint)ceil(shredDamage + assault * caster.gear.assault);
             case Mechanic.actuatorStacks:
             case Mechanic.spendPerPulse:
             case Mechanic.blink:
@@ -1311,9 +1333,14 @@ final class LocalMap
             case Mechanic.injection: case Mechanic.flameBurst: case Mechanic.atomize:
             case Mechanic.ordinary: break;
         }
-        if (ability.spell == 32351 && active.remaining < ability.time.pulses) damage = 0.67;
+        if (ability.spell == 32351 && active.remaining < ability.time.pulses)
+        {
+            damage = 0.67;
+            support = 0.0213;
+        }
+        damage = caster.level * damage + assault * caster.gear.assault + support * caster.gear.support;
         if (caster.buff.spell == 42908) damage *= 1.2;
-        return cast(uint)ceil(caster.level * damage);
+        return cast(uint)ceil(damage);
     }
 
     private WorldUnit[] friendlyTargets(WorldUnit caster, const ref Ability ability, uint preferred,
@@ -1376,23 +1403,41 @@ final class LocalMap
         }
         else targets = friendlyTargets(caster, *ability, hit.request.target, state.party, miss);
         double scale = ability.amountPerLevel;
+        double support = ability.supportRatio;
         if (ability.support == Support.reverie)
         {
             immutable float[5] levels = [7.94f, 18.52f, 29.10f, 39.68f, 52.91f];
+            immutable double[5] ratios = [0.149, 0.347, 0.546, 0.744, 0.992];
             scale = levels[state.spent - 1];
+            support = ratios[state.spent - 1];
         }
         if (ability.support == Support.vitality)
         {
             immutable float[3] levels = [14.41f, 25.22f, 36.03f];
-            scale = levels[chargeStage(hit.spell, simulationTime - state.started) - 1];
+            immutable double[3] ratios = [0.27, 0.473, 0.676];
+            auto index = chargeStage(hit.spell, simulationTime - state.started) - 1;
+            scale = levels[index];
+            support = ratios[index];
         }
         if (ability.support == Support.runic)
         {
-            if (hit.spell == 52707) scale = 15.75;
-            if (hit.origin.position == state.hit.origin.position) scale *= 1.15;
+            if (hit.spell == 52707)
+            {
+                scale = 15.75;
+                support = 0.2953;
+            }
+            if (hit.origin.position == state.hit.origin.position)
+            {
+                scale *= 1.15;
+                support *= 1.15;
+            }
         }
-        if (hit.spell == 39327) scale = 77.49;
-        uint amount = cast(uint)ceil(scale * caster.level);
+        if (hit.spell == 39327)
+        {
+            scale = 77.49;
+            support = 1.453;
+        }
+        uint amount = cast(uint)ceil(scale * caster.level + support * caster.gear.support);
         foreach (ally; targets)
         {
             Impact impact = Impact(ally.id, 0, ally.health, ally.location);
@@ -1622,7 +1667,7 @@ final class LocalMap
             if (first && target.control.castId == hit.id) publishCreatureEvent(*target, PeerAction.controlApplied);
         if (caster.power != before) publishPower(caster);
         foreach (target; targets)
-            if (!target.health && target.loot.itemId) dropLoot(caster, *target);
+            if (!target.health) foreach (item; target.loot) dropLoot(caster, *target, item);
         if (ability.mechanic == Mechanic.blink) relocate(caster, blinkDestination(hit.origin));
         if (last) state = ActiveCast.init;
         else
@@ -1716,6 +1761,16 @@ final class LocalMap
             owner.artillery = CreatureSpawn.init;
             owner.artilleryTarget = 0;
             owner.botCredit = null;
+        }
+    }
+
+    void updateGear(WorldUnit player, GearPower power)
+    {
+        synchronized (this)
+        {
+            if (player.equipmentPower == power) return;
+            player.equipmentPower = power;
+            notifyState(player, PeerAction.gearChanged);
         }
     }
 
@@ -2103,8 +2158,7 @@ unittest
     appear(player);
     CreatureSpawn creature;
     creature.location = player.location;
-    creature.loot = LootTemplate(8115, 100, 1);
-    map.dropLoot(player, creature);
+    map.dropLoot(player, creature, LootTemplate(8115, 100, 1));
     auto original = map.nearbyLoot(player, 0, 0, true)[0];
     map.leave(player);
     player = map.enter(character);

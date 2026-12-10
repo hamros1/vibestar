@@ -1,5 +1,6 @@
 module wildstar.world.user;
 
+import wildstar.world.bag : BagRequest, BagResult, BagChange;
 import core.time : minutes, seconds;
 import std.algorithm : canFind;
 import std.exception : enforce;
@@ -18,7 +19,6 @@ import wildstar.protocol.loot : bagChanged, inventoryFull;
 import wildstar.world.port;
 import wildstar.world.party : Party, PartyPeer;
 import wildstar.protocol.party;
-import wildstar.protocol.bag;
 import wildstar.world.map : MapEvent, WorldUnit;
 import wildstar.world.outbox : WorldOutbox;
 import wildstar.protocol.characters : characterList, creationResult, selectionUnavailable, slotEntitlement;
@@ -233,16 +233,6 @@ private final class UserSession : UserEndpoint
                 user.whisper(this, readWhisper(inner.body));
                 return;
             }
-        }
-        if (inner.opcode == itemMove || inner.opcode == itemSplit || inner.opcode == itemDiscard)
-        {
-            synchronized (user)
-            {
-                if (user.online.get(name.toLower, null) !is this) return;
-            }
-            auto result = characters.editBag(characterId, readBagRequest(inner));
-            foreach (frame; bagUpdates(result)) send(frame);
-            return;
         }
         if (inner.opcode == groupInvite || inner.opcode == groupResponse || inner.opcode == groupLeave)
         {
@@ -500,6 +490,16 @@ private final class UserSession : UserEndpoint
     {
         persistence.revive(account, user.realm.id, characterId, location);
         synchronized (user) partyPeer.info.character.location = location;
+    }
+
+    override BagResult editBag(BagRequest request)
+    {
+        synchronized (user)
+        {
+            if (user.online.get(name.toLower, null) !is this)
+                return BagResult(BagChange.unchanged);
+        }
+        return persistence.editBag(characterId, request);
     }
 
     override void saveActionSet(ActionSet set) { persistence.saveActionSet(characterId, set); }

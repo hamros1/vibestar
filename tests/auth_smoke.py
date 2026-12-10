@@ -605,7 +605,7 @@ class AuthSmokeTest(unittest.TestCase):
         with self.world_session() as session:
             self.assertEqual(self.roster(session), ([expected], DEFAULT_TEMPLATES, 1))
 
-    def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=(), health=1000):
+    def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=(), health=1000, ratings=()):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         unit = entity(32)
         self.assertGreater(unit, 0)
@@ -630,16 +630,18 @@ class AuthSmokeTest(unittest.TestCase):
         for kind, value, width in motion:
             self.assertEqual((entity(5), entity(width)), (kind, value))
         self.assertEqual((entity(8), entity(8), entity(32), entity(32)),
-                         ((2 if cls in KITS else 1) + has_focus, 7, float_bits(1000), float_bits(1000)))
+                         ((2 if cls in KITS else 1) + has_focus + len(ratings), 7, float_bits(1000), float_bits(1000)))
         if cls in KITS:
             self.assertEqual((entity(8), entity(32), entity(32)), (KITS[cls][3] + 7, float_bits(KITS[cls][4]), float_bits(KITS[cls][4])))
         if has_focus:
             self.assertEqual((entity(8), entity(32), entity(32)), (5, float_bits(1000), float_bits(1000)))
+        for prop, value in ratings:
+            self.assertEqual((entity(8), entity(32), entity(32)), (prop, float_bits(value), float_bits(value)))
         self.assertEqual(entity(7 + 9 + 32), 0)
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
-    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False, xp=0, bindings=None):
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False, xp=0, bindings=None, equipped=(), ratings=()):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         if not transfer:
             client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
@@ -647,17 +649,19 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual(opcodes, (0xad, 0x262, 0x19b, 0x8b8, 0xf1, 0x636, 0x25e, 0x6bc))
         enter, entity, owner, unit_path, settings, control, state, paths = [BitFields(b).read for b in bodies]
         self.assertEqual((enter(15), enter(96), enter(64)), (world, float_bits(*position), 0))
-        unit = self.assert_unit_create(entity, record, position, yaw, health=health)
+        unit = self.assert_unit_create(entity, record, position, yaw, health=health, ratings=ratings)
         self.assertEqual((owner(32), owner(32)), (unit, 0))
         self.assertEqual((unit_path(32), unit_path(3)), (unit, path))
         self.assertEqual((settings(42), settings(32)), (0, 100))
         self.assertEqual((control(32), control(1), control(32)), (unit, 1, unit))
-        self.assertEqual(state(32), int(cls in KITS) + len(bag))
+        self.assertEqual(state(32), int(cls in KITS) + len(equipped) + len(bag))
         if cls in KITS:
             self.assertEqual((state(64), state(64), state(18), state(9), state(32), state(32)),
                              ((1 << 32) | unit, 0, KITS[cls][0 if faction == 167 else 1], 0, 16, 1))
             self.assertEqual(state(32+64+32+64+32+32+8+96+2*67+18+3+4+6+32), 0)
             self.assertEqual(state(6), 0x31)
+        for guid, item_id, slot, count in equipped:
+            self.assert_bag_item(state, guid, item_id, slot, count, 0x31, location=0)
         for guid, item_id, slot, count in bag:
             self.assert_bag_item(state, guid, item_id, slot, count, 0x31)
         self.assertEqual((state(16 * 64), state(32), state(32)), (0, xp, 0))
@@ -1730,13 +1734,23 @@ class AuthSmokeTest(unittest.TestCase):
                 mysql(f"INSERT INTO character_experience VALUES ({char},6280);"
                       f"INSERT INTO character_locations VALUES ({char},3460,5966,0,0,0,0)", self.database)
                 record, = self.roster(client, {char:(pos,0,5966)})[0]
-                me = self.assert_arrival(client, record, position=pos, yaw=0, xp=6280)
+                bag = []
+                if template == 469:
+                    guid = int(mysql(f"INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) "
+                                     f"VALUES ({char},0,88041,1); SELECT LAST_INSERT_ID()", self.database))
+                    bag.append((guid, 88041, 0, 1))
+                me = self.assert_arrival(client, record, position=pos, yaw=0, xp=6280, bag=bag)
                 self.assertEqual(client(0xf2, struct.pack("<H",5966), map_message=True), (0x61,b""))
                 return me
 
             tid = enter(tank, "Tank Stalker", 471)
             bot = BitFields(self.until(tank, 0x262)).read(32)
             hid = enter(heal, "Heal Esper", 469)
+            self.move_item(heal, (1,0), (0,10))
+            self.until(heal, 0x569)
+            for observer in (tank, heal):
+                self.assertEqual(self.until(observer, 0x93a),
+                                 struct.pack("<IBBffBff", hid, 2, 35, 20.0475, 20.0475, 36, 20.0475, 20.0475))
             self.bind(tank, [23892])
             self.until(tank, 0x19d)
             self.bind(heal, [19102, 19030])
@@ -1766,7 +1780,7 @@ class AuthSmokeTest(unittest.TestCase):
             cast(heal, 1, 0)
             for client, opcode in ((heal, 0x937), (tank, 0x92f)):
                 r = BitFields(self.until(client, 0x247)).read
-                self.assertEqual((r(6),r(32),r(32)), (12,25,81))
+                self.assertEqual((r(6),r(32),r(32)), (12,25,87))  # 112 total healing including overheal
                 hp(client, opcode, tid, 1000)
 
     def test_volatile_injection_party(self):
@@ -2089,13 +2103,13 @@ class AuthSmokeTest(unittest.TestCase):
             self.assertEqual(shared(0x937), struct.pack("<IIB", bot, 150, 0))
             self.assertLess(math.dist(bot_movement(False), home), 0.001)
 
-    def assert_bag_item(self, read, guid, item_id, slot, count, reason):
+    def assert_bag_item(self, read, guid, item_id, slot, count, reason, location=1):
         self.assertEqual((read(64), read(64), read(18), read(9), read(32), read(32)),
-                         (guid, 0, item_id, 1, slot, count))
+                         (guid, 0, item_id, location, slot, count))
         self.assertEqual(read(32+64+32+64+32+32+8+96+2*67+18+3+4+6+32), 0)
         self.assertEqual(read(6), reason)
 
-    def loot_offer(self, client):
+    def loot_offer(self, client, item_id=8115, quality=1):
         op, body = client.receive()
         self.assertEqual(op, 0x262)
         read = BitFields(body).read
@@ -2107,8 +2121,8 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((read(32), read(32), read(1), read(32)), (source, 0, 0, 1))
         item = read(32)
         self.assertNotEqual(item, source)
-        self.assertEqual((read(32), read(32), read(32), read(4)), (0, 8115, 1, 1))
-        self.assertEqual((read(128), read(32), read(32)), (0, 1, 0))
+        self.assertEqual((read(32), read(32), read(32), read(4)), (0, item_id, 1, 1))
+        self.assertEqual((read(128), read(32), read(32)), (0, quality, 0))
         return source, item
 
     def assert_loot_removed(self, client, source, item, player):
@@ -2293,6 +2307,107 @@ class AuthSmokeTest(unittest.TestCase):
         self.start()
         with self.world_session() as a:
             self.assert_arrival(a, record, bag=[(first, 8115, 2, 100), (new, 8115, 3, 10)])
+
+    def move_item(self, client, source, destination):
+        fields = BitFields()
+        for location, slot in (source, destination):
+            fields.write(location, 9)
+            fields.write(slot, 32)
+        client.send(0x182, fields.bytes(), map_message=True)
+
+    def test_servicebot_equipment_and_power(self):
+        for fixture in ("local_practice_bot", "local_practice_gear", "local_training_target"):
+            mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
+        mysql("UPDATE creature_template SET health=25 WHERE id=50868;"
+              "UPDATE creature_spawn SET x=141 WHERE id=2", self.database)
+        self.stop()
+        self.start(private_workers=("_private",))
+        pos = (145, -882, -417)
+        implant = 88041
+        slot = (0, 10)
+        ratings = [(35, 20.0475), (36, 20.0475)]
+
+        def enter(client, record, xp, **kwargs):
+            me = self.assert_arrival(client, record, xp=xp, position=pos, yaw=1.5, **kwargs)
+            client.send(0x635, struct.pack("<I", me), map_message=True)
+            self.assertEqual(client(0xf2, struct.pack("<H",5966), map_message=True), (0x61,b""))
+            npcs = {}
+            for _ in range(2):
+                r = BitFields(self.until(client, 0x262)).read
+                unit = r(32)
+                self.assertEqual(r(6), 0)
+                npcs[r(18)] = unit
+            return me, npcs[75108], npcs[39994]
+
+        def shred(client, target, damage):
+            client.send(0x4db, struct.pack("<HIB", 0, target, 1), map_message=True)
+            r = BitFields(self.until(client, 0x247)).read
+            self.assertEqual((r(6), r(32)), (3, damage))
+
+        def moved(client, source, dest, value):
+            self.move_item(client, source, dest)
+            self.assertEqual(self.until(client, 0x569), struct.pack("<QQ", guid, dest[0] << 8 | dest[1]))
+            self.assertEqual(self.until(client, 0x93a), struct.pack("<IBBffBff", me, 2, 35, value, value, 36, value, value))
+
+        with self.world_session() as client:
+            _, char = self.create(client, "Gear Pilot", creation_id=471)
+            mysql(f"INSERT INTO character_locations VALUES ({char},3460,5966,145,-882,-417,1.5);"
+                  f"INSERT INTO character_experience VALUES ({char},2860)", self.database)
+            record, = self.roster(client, {char:(pos,1.5,5966)})[0]
+            me, dummy, bot = enter(client, record, 2860)
+            shred(client, bot, 25)
+            self.until(client, 0x804)
+            self.loot_offer(client)
+            source, loot = self.loot_offer(client, implant, 5)
+            client.send(0x14f, struct.pack("<IIB", source, loot, 1), map_message=True)
+            item = self.until(client, 0x111)
+            guid = struct.unpack_from("<Q", item)[0]
+            self.assert_bag_item(BitFields(item).read, guid, implant, 0, 1, 0xf)
+            self.assert_loot_removed(client, source, loot, me)
+            self.move_item(client, (1,0), slot)
+            self.assertEqual(self.until(client, 0x56a), struct.pack("<QI", guid, 0x1f))
+
+        self.stop()
+        mysql(f"UPDATE character_experience SET total_xp=4320 WHERE character_id={char}", self.database)
+        spare = int(mysql(f"INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) "
+                          f"VALUES ({char},10,88041,1); SELECT LAST_INSERT_ID()", self.database))
+        junk = int(mysql(f"INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) "
+                         f"VALUES ({char},11,8115,1); SELECT LAST_INSERT_ID()", self.database))
+        other_items = [(spare,implant,10,1), (junk,8115,11,1)]
+        self.start(private_workers=("_private",))
+        with self.world_session() as client:
+            record, = self.roster(client, {char:(pos,1.5,5966)})[0]
+            me, dummy, _ = enter(client, record, 4320, bag=[(guid,implant,0,1), *other_items])
+            self.move_item(client, (1,0), (0,16))  # synthetic starter weapon
+            self.assertEqual(self.until(client, 0x56a), struct.pack("<QI", guid, 0x1f))
+            moved(client, (1,0), slot, 20.0475)
+            # A bag and an equipment slot can share the same index. Swaps preserve
+            # both GUIDs and replacing one implant with another contributes power once.
+            self.move_item(client, (1,10), slot)
+            self.assertEqual(self.until(client, 0x568), struct.pack("<QQQQ", spare, 10, guid, 0x10a))
+            self.move_item(client, slot, (1,11))
+            self.assertEqual(self.until(client, 0x56a), struct.pack("<QI", spare, 0x1f))
+            self.move_item(client, (1,10), slot)
+            self.assertEqual(self.until(client, 0x568), struct.pack("<QQQQ", guid, 10, spare, 0x10a))
+            saved = f"SELECT guid,location,bag_slot FROM character_inventory WHERE guid={guid}"
+            self.assertEqual(mysql(saved, self.database).split(), [str(guid), "0", "10"])
+            shred(client, dummy, 27)
+            moved(client, slot, (1,3), 0)
+            time.sleep(1.05)
+            shred(client, dummy, 25)
+            moved(client, (1,3), slot, 20.0475)
+
+        self.stop()
+        self.start(private_workers=("_private",))
+        with self.world_session() as client:
+            gear = dict(bag=other_items, equipped=[(guid,implant,10,1)], ratings=ratings)
+            me, dummy, _ = enter(client, record, 4320, **gear)
+            if not os.environ.get("WILDSTAR_TEST_STANDALONE"):
+                send_say(client, 1, "!portal")
+                self.assert_chat_accepted(client, 1, record[1], me)
+                self.until(client, 0x639)
+                me, dummy, _ = enter(client, record, 4320, transfer=True, **gear)
+            shred(client, dummy, 27)
 
     def test_loot_range_stacking_and_bag_capacity(self):
         mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)

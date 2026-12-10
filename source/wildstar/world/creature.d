@@ -23,7 +23,7 @@ struct CreatureSpawn
     uint maxHealth, killXp;
     bool trainingTarget;
     uint meleeDamage;
-    LootTemplate loot;
+    LootTemplate[] loot;
     ulong opponentCharacter, nextSwing, intimidatedUntil;
     uint opponentUnit;
     double[ulong] threat; // character ID to accumulated threat in this encounter
@@ -125,12 +125,19 @@ CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
         LEFT JOIN creature_melee melee ON melee.template_id=t.id
         LEFT JOIN creature_loot_template loot ON loot.template_id=t.id
         LEFT JOIN creature_kill_xp xp ON xp.template_id=t.id
-        WHERE s.realm=? ORDER BY s.id`)(realm);
+        WHERE s.realm=? ORDER BY s.id,loot.item_id`)(realm);
     CreatureSpawn[] spawns;
     foreach (row; rows)
     {
+        auto drop = LootTemplate(row[15].to!uint, row[16].to!uint, row[17].to!uint);
+        auto id = row[0].to!uint;
+        if (spawns.length && spawns[$-1].spawnId == id)
+        {
+            spawns[$-1].loot ~= drop;
+            continue;
+        }
         CreatureSpawn spawn;
-        spawn.spawnId = row[0].to!uint;
+        spawn.spawnId = id;
         spawn.creatureId = row[1].to!uint;
         spawn.displayId = row[2].to!uint;
         spawn.faction = row[3].to!uint;
@@ -146,7 +153,7 @@ CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
         spawn.wanderRadius = row[12].to!float;
         spawn.trainingTarget = row[13] == "1";
         spawn.meleeDamage = row[14].to!uint;
-        spawn.loot = LootTemplate(row[15].to!uint, row[16].to!uint, row[17].to!uint);
+        if (drop.itemId) spawn.loot ~= drop;
         spawn.killXp = row[18].to!uint;
         spawns ~= spawn;
     }

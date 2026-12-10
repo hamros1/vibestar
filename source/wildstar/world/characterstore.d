@@ -124,10 +124,10 @@ final class CharacterStore
     BagItem[] inventory(ulong characterId)
     {
         BagItem[] items;
-        auto rows = db.query!(`SELECT guid,item_id,bag_slot,stack_count FROM character_inventory
-            WHERE character_id=? ORDER BY bag_slot`)(characterId);
+        auto rows = db.query!(`SELECT guid,item_id,bag_slot,stack_count,location FROM character_inventory
+            WHERE character_id=? ORDER BY location,bag_slot`)(characterId);
         foreach (row; rows)
-            items ~= BagItem(row[0].to!ulong, row[1].to!uint, row[2].to!uint, row[3].to!uint);
+            items ~= BagItem(row[0].to!ulong, row[1].to!uint, row[2].to!uint, row[3].to!uint, row[4].to!uint);
         return items;
     }
 
@@ -158,6 +158,7 @@ final class CharacterStore
         Pickup pickup;
         foreach (item; inventory(id))
         {
+            if (item.location != inventoryBag) continue;
             occupied[item.slot] = true;
             if (item.itemId == itemId && item.count < stackLimit)
             {
@@ -187,6 +188,8 @@ final class CharacterStore
         scope (failure) db.execute!"ROLLBACK"();
         enforce(db.query!"SELECT id FROM characters WHERE id=? FOR UPDATE"(owner).length == 1, "Missing bag owner");
         auto result = applyBagEdit(owner, request);
+        if (result.changedEquipment(request))
+            result.power = equippedPower(inventory(owner));
         db.execute!"COMMIT"();
         return result;
     }
@@ -196,11 +199,26 @@ final class CharacterStore
         BagItem src, dst;
         foreach (item; inventory(owner))
         {
-            if (request.action == BagAction.split ? item.guid == request.guid : item.slot == request.from)
+            if (request.action == BagAction.split ? item.guid == request.guid :
+                item.slot == request.from && item.location == request.fromLocation)
                 src = item;
-            if (item.slot == request.to) dst = item;
+            if (item.slot == request.to && item.location == request.toLocation) dst = item;
         }
         if (!src.guid) return BagResult.init;
+        if (src.location == inventoryEquipped || request.toLocation == inventoryEquipped)
+        {
+            if (request.action != BagAction.move) return BagResult(BagChange.invalid, src);
+            auto rows = db.query!"SELECT total_xp FROM character_experience WHERE character_id=?"(owner);
+            uint level = rows.length ? levelForXp(rows[0][0].to!uint) : 1;
+            bool fits(BagItem item, uint location, uint slot)
+            {
+                if (!item.guid || location == inventoryBag) return true;
+                auto gear = equipmentFor(item.itemId);
+                return gear && gear.slot == slot && item.count == 1 && level >= gear.minLevel;
+            }
+            if (!fits(src, request.toLocation, request.to) || !fits(dst, src.location, src.slot))
+                return BagResult(BagChange.invalid, src);
+        }
         if (request.action == BagAction.discard)
         {
             db.execute!"DELETE FROM character_inventory WHERE guid=?"(src.guid);
@@ -218,14 +236,15 @@ final class CharacterStore
             setCount(src);
             return BagResult(BagChange.split, src, dst);
         }
-        if (src.slot == request.to) return BagResult(BagChange.unchanged);
+        if (src.slot == request.to && src.location == request.toLocation) return BagResult(BagChange.unchanged);
         if (!dst.guid)
         {
             src.slot = request.to;
-            db.execute!"UPDATE character_inventory SET bag_slot=? WHERE guid=?"(src.slot, src.guid);
+            src.location = request.toLocation;
+            db.execute!"UPDATE character_inventory SET bag_slot=?,location=? WHERE guid=?"(src.slot, src.location, src.guid);
             return BagResult(BagChange.moved, src);
         }
-        if (src.itemId == dst.itemId)
+        if (src.location == inventoryBag && dst.location == inventoryBag && src.itemId == dst.itemId)
         {
             // Loot and quest awards currently supply the item definitions on the realm.
             auto limit = db.query!(`SELECT COALESCE(MIN(capacity),1) FROM
@@ -249,10 +268,11 @@ final class CharacterStore
         // in a full bag. Reinsert the same GUID. Loot receipts have character lifetime.
         import std.algorithm : swap;
         swap(src.slot, dst.slot);
+        swap(src.location, dst.location);
         db.execute!"DELETE FROM character_inventory WHERE guid=?"(dst.guid);
-        db.execute!"UPDATE character_inventory SET bag_slot=? WHERE guid=?"(src.slot, src.guid);
-        db.execute!(`INSERT INTO character_inventory (guid,character_id,bag_slot,item_id,stack_count)
-            VALUES (?,?,?,?,?)`)(dst.guid, owner, dst.slot, dst.itemId, dst.count);
+        db.execute!"UPDATE character_inventory SET bag_slot=?,location=? WHERE guid=?"(src.slot, src.location, src.guid);
+        db.execute!(`INSERT INTO character_inventory (guid,character_id,bag_slot,item_id,stack_count,location)
+            VALUES (?,?,?,?,?,?)`)(dst.guid, owner, dst.slot, dst.itemId, dst.count, dst.location);
         return BagResult(BagChange.swapped, src, dst);
     }
 

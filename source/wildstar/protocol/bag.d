@@ -5,18 +5,18 @@ import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.frame : Packet, encodeFrame;
 import wildstar.protocol.loot : bagChanged;
 import wildstar.world.bag;
-import wildstar.world.loot : BagItem, Pickup, PickupResult, bagSlots;
+import wildstar.world.loot : BagItem, Pickup, PickupResult, bagSlots, inventoryBag, inventoryEquipped;
 
 @safe:
 
 enum ushort itemMove = 0x182, itemSplit = 0x17d, itemDiscard = 0x149;
 private enum splitReason = 0, playerRequested = 0x15;
 
-private uint readSlot(ref BitReader b)
+private uint readSlot(ref BitReader b, out uint location)
 {
-    auto location = b.get!9();
+    location = b.get!9();
     auto slot = b.get!32();
-    return location == 1 && slot < bagSlots ? slot : bagSlots;
+    return (location == inventoryBag || location == inventoryEquipped) && slot < bagSlots ? slot : bagSlots;
 }
 
 BagRequest readBagRequest(Packet p)
@@ -27,19 +27,19 @@ BagRequest readBagRequest(Packet p)
     {
         case itemMove:
             request.action = BagAction.move;
-            request.from = readSlot(b);
-            request.to = readSlot(b);
+            request.from = readSlot(b, request.fromLocation);
+            request.to = readSlot(b, request.toLocation);
             break;
         case itemSplit:
             request.action = BagAction.split;
             ulong low = b.get!32();
             request.guid = low | (ulong(b.get!32()) << 32);
-            request.to = readSlot(b);
+            request.to = readSlot(b, request.toLocation);
             request.count = b.get!32();
             break;
         case itemDiscard:
             request.action = BagAction.discard;
-            request.from = readSlot(b);
+            request.from = readSlot(b, request.fromLocation);
             break;
         default: throw new Exception("Unknown bag operation");
     }
@@ -50,7 +50,7 @@ BagRequest readBagRequest(Packet p)
 private void writeDestination(ref BitWriter b, BagItem item)
 {
     b.put!64(item.guid);
-    b.put!64(0x100 | item.slot); // bag slot in the low byte, inventory location 1 in the next byte
+    b.put!64((item.location << 8) | item.slot);
 }
 
 private ubyte[] removed(BagItem item, uint reason)

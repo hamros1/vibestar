@@ -7,7 +7,7 @@ import wildstar.world.character : CharacterLocation;
 import wildstar.world.creature : CreatureSpawn;
 import wildstar.world.combat : Kit, kitFor, usesFocus, practiceFocus;
 import wildstar.protocol.loot : writeItem;
-import wildstar.world.loot : GroundLoot, BagItem;
+import wildstar.world.loot : GroundLoot, BagItem, GearPower;
 import wildstar.world.map : WorldUnit, MapRequest, MapAction, MovementCommand;
 import wildstar.protocol.bits : BitReader, BitWriter;
 import wildstar.protocol.movement : readMovement, writeCommand;
@@ -41,7 +41,7 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!8(0); // premium tier
     b.put!14(0); // title
     writeUnitState(b, player.location, player.health, player.level, c.option.faction, 0,
-        player.senderTime, player.activeMotion, player.maxHealth, kitFor(c.option.classId), player.resource, player.focus);
+        player.senderTime, player.activeMotion, player.maxHealth, kitFor(c.option.classId), player.resource, player.focus, player.gear);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -75,7 +75,7 @@ ubyte[] groundLootCreate(const ref GroundLoot drop)
 }
 
 private void writeUnitState(ref BitWriter b, CharacterLocation location, uint health, uint level,
-    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, immutable(Kit)* kit = null, uint power = 0, uint focus = 0)
+    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, immutable(Kit)* kit = null, uint power = 0, uint focus = 0, GearPower gear = GearPower.init)
 {
     b.put!8(0); // unit flags
     bool hasFocus = kit && usesFocus(kit.classId);
@@ -111,7 +111,8 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
     b.put!1(0);
     foreach (ref cmd; motion)
         if (cmd.length) writeCommand(b, cmd);
-    b.put!8((maxHealth ? 1 : 0) + (kit !is null ? 1 : 0) + hasFocus);
+    bool hasGear = gear != GearPower.init;
+    b.put!8((maxHealth ? 1 : 0) + (kit !is null ? 1 : 0) + hasFocus + (hasGear ? 2 : 0));
     if (maxHealth)
     {
         b.put!8(7); // maximum health, base and current property value
@@ -130,6 +131,7 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
         b.putFloat(practiceFocus);
         b.putFloat(practiceFocus);
     }
+    if (hasGear) writeGear(b, gear);
     b.put!7(0); // item visuals
     b.put!9(0); // active spells
     b.put!32(0); // spell ID
@@ -148,6 +150,25 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
     b.put!15(0); // outfit
 }
 
+private void writeGear(ref BitWriter b, GearPower gear)
+{
+    foreach (i, rating; [gear.assault, gear.support])
+    {
+        b.put!8(35 + i); // UnitProperty2 AssaultRating and SupportRating
+        b.putFloat(rating);
+        b.putFloat(rating);
+    }
+}
+
+ubyte[] gearProperties(uint unit, GearPower gear)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!8(2);
+    writeGear(b, gear);
+    return encodeFrame(0x93a, b.bytes);
+}
+
 private ubyte[] initialPlayerState(const WorldUnit player, const(BagItem)[] bag)
 {
     BitWriter b;
@@ -159,7 +180,7 @@ private ubyte[] initialPlayerState(const WorldUnit player, const(BagItem)[] bag)
         uint weapon = player.character.option.faction == 167 ? kit.exileWeapon : kit.dominionWeapon;
         writeItem(b, (1UL << 32) | player.id, weapon, 0, 16);
     }
-    foreach (item; bag) writeItem(b, item.guid, item.itemId, 1, item.slot, item.count);
+    foreach (item; bag) writeItem(b, item.guid, item.itemId, item.location, item.slot, item.count);
     foreach (i; 0 .. 15)
         b.put!64(0); // currencies
     b.put!64(0); // money trade limit

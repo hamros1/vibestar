@@ -108,10 +108,11 @@ CREATE TABLE IF NOT EXISTS creature_melee (
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS creature_loot_template (
-    template_id INT UNSIGNED PRIMARY KEY,
+    template_id INT UNSIGNED NOT NULL,
     item_id INT UNSIGNED NOT NULL CHECK (item_id BETWEEN 1 AND 262143),
     stack_limit INT UNSIGNED NOT NULL CHECK (stack_limit > 0),
     quality INT UNSIGNED NOT NULL,
+    PRIMARY KEY (template_id,item_id),
     FOREIGN KEY (template_id) REFERENCES creature_template(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -122,9 +123,26 @@ CREATE TABLE IF NOT EXISTS character_inventory (
     bag_slot TINYINT UNSIGNED NOT NULL CHECK (bag_slot < 16),
     item_id INT UNSIGNED NOT NULL CHECK (item_id BETWEEN 1 AND 262143),
     stack_count INT UNSIGNED NOT NULL CHECK (stack_count > 0),
-    UNIQUE KEY character_slot (character_id, bag_slot),
+    location TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (location IN (0,1)),
+    UNIQUE KEY character_slot (character_id, location, bag_slot),
     FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
 ) ENGINE=InnoDB AUTO_INCREMENT=8589934592;
+
+-- Existing inventories use location 1 (bags). Both schema upgrades are atomic DDL.
+SET @inventory_upgrade = IF(EXISTS (SELECT 1 FROM information_schema.columns
+    WHERE table_schema=DATABASE() AND table_name='character_inventory' AND column_name='location'),
+    'DO 0', 'ALTER TABLE character_inventory ADD location TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (location IN (0,1)),
+    DROP INDEX character_slot, ADD UNIQUE KEY character_slot (character_id,location,bag_slot)');
+PREPARE upgrade FROM @inventory_upgrade;
+EXECUTE upgrade;
+DEALLOCATE PREPARE upgrade;
+
+SET @loot_upgrade = IF(EXISTS (SELECT 1 FROM information_schema.statistics
+    WHERE table_schema=DATABASE() AND table_name='creature_loot_template' AND index_name='PRIMARY' AND column_name='item_id'),
+    'DO 0', 'ALTER TABLE creature_loot_template DROP PRIMARY KEY, ADD PRIMARY KEY (template_id,item_id)');
+PREPARE upgrade FROM @loot_upgrade;
+EXECUTE upgrade;
+DEALLOCATE PREPARE upgrade;
 
 -- Legacy item-linked claims, retained for the receipt migration below.
 CREATE TABLE IF NOT EXISTS character_loot_claim (

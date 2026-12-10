@@ -93,7 +93,7 @@ ubyte[] bagChanged(Pickup pickup, uint reason = lootReason)
         b.put!6(reason);
         return encodeFrame(0x017f, b.bytes);
     }
-    writeItem(b, item.guid, item.itemId, 1, item.slot, item.count, reason);
+    writeItem(b, item.guid, item.itemId, item.location, item.slot, item.count, reason);
     return encodeFrame(0x0111, b.bytes);
 }
 

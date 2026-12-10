@@ -4,6 +4,7 @@ import std.algorithm : min;
 
 import std.exception : enforce;
 import std.stdio : stderr;
+import wildstar.protocol.bag;
 import wildstar.protocol.bits : BitReader;
 import wildstar.protocol.chat;
 import wildstar.protocol.combat;
@@ -37,7 +38,7 @@ final class SimulationVisit : WorldVisit
 
     static WorldVisit open(LocalMap world, Arrival arrival, VisitHost host)
     {
-        auto unit = world.enter(arrival.character, arrival.health);
+        auto unit = world.enter(arrival.character, arrival.health, equippedPower(arrival.bag));
         if (!unit) return null;
         scope (failure) world.leave(unit);
         auto visit = new SimulationVisit;
@@ -82,6 +83,9 @@ final class SimulationVisit : WorldVisit
             case PeerAction.innateApplied: case PeerAction.innateRemoved:
                 foreach (frame; innateBuffState(other.id, other.location, other.innateBuff,
                     action == PeerAction.innateApplied)) host.send(frame);
+                break;
+            case PeerAction.gearChanged:
+                host.send(gearProperties(other.id, other.gear));
                 break;
             case PeerAction.combatChanged:
                 host.send(combatState(other.id, other.fighting));
@@ -152,7 +156,15 @@ final class SimulationVisit : WorldVisit
                     unit.id, inner.opcode, tag, inner.body.length);
             }
         }
-        if (inner.opcode == targetSelect)
+        if (inner.opcode == itemMove || inner.opcode == itemSplit || inner.opcode == itemDiscard)
+        {
+            auto request = readBagRequest(inner);
+            auto result = host.editBag(request);
+            foreach (frame; bagUpdates(result)) host.send(frame);
+            if (result.changedEquipment(request))
+                world.updateGear(unit, result.power);
+        }
+        else if (inner.opcode == targetSelect)
         {
             auto target = readTarget(inner);
             debug (CombatTrace) stderr.writefln("Select unit=%s target=%s", unit.id, target);
@@ -380,7 +392,7 @@ final class SimulationVisit : WorldVisit
                 host.send(creatureControl(creature.unitId, creature.control, action == PeerAction.controlApplied));
                 break;
             case PeerAction.innateApplied: case PeerAction.innateRemoved: case PeerAction.combatChanged:
-            case PeerAction.relocated: assert(false);
+            case PeerAction.relocated: case PeerAction.gearChanged: assert(false);
             case PeerAction.opponentChanged:
                 sendOpponent(creature);
                 break;

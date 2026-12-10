@@ -1,5 +1,6 @@
 module wildstar.world.port;
 
+import wildstar.world.bag : BagRequest, BagResult;
 import wildstar.protocol.frame : Packet;
 import wildstar.world.character : Character, CharacterLocation;
 import wildstar.world.quest;
@@ -28,6 +29,7 @@ interface VisitHost
     void visiblePlayer(ulong characterId, uint unitId); // zero on departure
     void saveLocation(CharacterLocation location);
     bool saveDeath();
+    BagResult editBag(BagRequest request);
     void saveActionSet(ActionSet set);
     ulong[] partyCharacters();
     void revive(CharacterLocation location);

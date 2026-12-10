@@ -1,5 +1,6 @@
 module wildstar.cluster.remote;
 
+import wildstar.world.bag : BagRequest, BagResult;
 import core.thread : Thread;
 import core.time : seconds;
 import std.exception : enforce;
@@ -110,6 +111,7 @@ final class RemoteVisit : WorldVisit
                 case Message.revive: host.revive(unpack!CharacterLocation(event.body)); break;
                 case Message.death: result = pack(host.saveDeath()); break;
                 case Message.partyCharacters: result = pack(host.partyCharacters()); break;
+                case Message.bag: result = pack(host.editBag(unpack!BagRequest(event.body))); break;
                 case Message.actionSet: host.saveActionSet(unpack!ActionSet(event.body)); break;
                 case Message.quest: result = pack(host.requestQuest(unpack!QuestCommand(event.body))); break;
                 case Message.kill: result = pack(host.reportKill(unpack!CreatureKill(event.body))); break;
