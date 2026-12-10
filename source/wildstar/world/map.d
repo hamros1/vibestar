@@ -51,11 +51,12 @@ struct MapRequest
 
 enum MapEvent { none, entered, logoutStarted, left, portal }
 
-enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved, innateApplied, innateRemoved, combatChanged }
+enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved, innateApplied, innateRemoved, combatChanged, opponentChanged }
 private struct TimedBuff
 {
     InnateBuff buff;
     ulong expiresAt;
+    uint absorption;
 }
 
 private alias ObserveBuff = void delegate(WorldUnit, InnateBuff, bool);
@@ -82,6 +83,7 @@ private struct ActiveCast
     ReportKill report;
     uint[] victims;
     bool attached;
+    const(ulong)[] party;
 }
 
 /// One visit to the map. Only the owning session's worker dispatches requests to this unit.
@@ -116,6 +118,9 @@ final class WorldUnit
     private void delegate(uint, uint, uint) observeLevel;
     private MonoTime nextCast;
     private uint power;
+    private uint currentFocus = practiceFocus;
+    private ulong nextFocusTick;
+    uint focus() const pure @safe { return currentFocus; }
     private ActiveCast casting;
     private ActiveCast[] ongoing;
     private struct Charges
@@ -161,7 +166,8 @@ final class WorldUnit
     private ulong nextPowerTick;
     private void delegate(uint, uint, uint) observePower;
     uint resource() const @safe { return power; }
-    private uint selectedCreature;
+    private uint selectedCreature, selectedAlly, probeCast;
+    bool seesPlayer(uint target) const @safe { return target == id || (target in viewers) !is null; }
     private bool[uint] visibleCreatures;
     private Hear hear;
     // A viewer is present from create to destroy. Its first relay resets the clock.
@@ -270,6 +276,8 @@ final class WorldUnit
                 if (hasControl && phase != Phase.loading && request.zone && currentLocation.zone != request.zone)
                 {
                     currentLocation.zone = request.zone;
+                    probeCast = 0;
+                    map.removeTimedBuff(this, 41334);
                     foreach (ref drop; map.drops) map.updateLootVisibility(this, drop);
                 }
                 break;
@@ -310,6 +318,12 @@ final class WorldUnit
         {
             currentLocation = destination;
             currentHealth = maxHealth;
+            if (focus < practiceFocus)
+            {
+                currentFocus = practiceFocus;
+                nextFocusTick = 0;
+                map.publishStat(this, 1, focus);
+            }
             actuatorStacks = 0;
             ++grantTicket;
             hasMoved = false;
@@ -476,6 +490,8 @@ final class LocalMap
             {
                 unit.viewers.remove(other.id);
                 other.viewers.remove(unit.id);
+                if (unit.selectedAlly == other.id) unit.selectedAlly = 0;
+                if (other.selectedAlly == unit.id) other.selectedAlly = 0;
                 other.observe(PeerAction.disappeared, unit, MovementBatch.init, false);
                 unit.observe(PeerAction.disappeared, other, MovementBatch.init, false);
             }
@@ -549,6 +565,13 @@ final class LocalMap
             {
                 if (unit.health && unit.phase == WorldUnit.Phase.spawned)
                 {
+                    if (unit.nextFocusTick && simulationTime >= unit.nextFocusTick)
+                    {
+                        auto ticks = 1 + (simulationTime - unit.nextFocusTick) / 1000;
+                        unit.currentFocus = cast(uint)min(practiceFocus, unit.focus + 20 * ticks);
+                        unit.nextFocusTick = unit.focus == practiceFocus ? 0 : unit.nextFocusTick + 1000 * ticks;
+                        publishStat(unit, 1, unit.focus);
+                    }
                     tickInnate(unit);
                     tickTimedBuffs(unit);
                     foreach (spell, ref pool; unit.recharges)
@@ -577,7 +600,7 @@ final class LocalMap
                 if (!unit.health || unit.phase != WorldUnit.Phase.spawned) cancelCast(unit);
                 else
                 {
-                    if (unit.casting.ability.mechanic == Mechanic.chargedShot)
+                    if (unit.casting.ability.charged)
                     {
                         auto held = milliseconds - unit.casting.started;
                         uint stage = chargeStage(unit.casting.hit.spell, held);
@@ -651,9 +674,65 @@ final class LocalMap
         }
     }
 
+    private void setOpponent(ref CreatureSpawn creature, ulong id)
+    {
+        if (creature.opponentCharacter == id) return;
+        creature.opponentCharacter = id;
+        creature.opponentUnit = id ? units[id].id : 0;
+        publishCreatureEvent(creature, PeerAction.opponentChanged);
+    }
+
+    private void addThreat(ref CreatureSpawn creature, WorldUnit player, double amount, uint intimidateMs = 0)
+    {
+        if (!creature.meleeDamage || creature.returningHome || creature.life != CreatureSpawn.Life.alive) return;
+        auto id = player.character.id;
+        double score = creature.threat.get(id, 0) + amount;
+        if (intimidateMs)
+        {
+            foreach (other; creature.threat) if (other > score) score = other;
+            creature.intimidatedUntil = simulationTime + intimidateMs;
+        }
+        creature.threat[id] = score;
+        if (!creature.opponentCharacter) creature.nextSwing = simulationTime + swingInterval;
+        if (intimidateMs || !creature.opponentCharacter ||
+            (creature.intimidatedUntil <= simulationTime && score > creature.threat.get(creature.opponentCharacter, 0)))
+            setOpponent(creature, id);
+    }
+
+    private void selectOpponent(ref CreatureSpawn creature)
+    {
+        ulong best;
+        double highest = -1;
+        ulong[] stale;
+        foreach (id, score; creature.threat)
+        {
+            auto player = units.get(id, null);
+            if (!player || !player.health || player.phase != WorldUnit.Phase.spawned ||
+                player.location.world != creature.home.world || player.location.zone != creature.home.zone ||
+                distanceSquared(player.location, creature.home) > leashRadius * leashRadius ||
+                abs(player.location.position[1] - creature.home.position[1]) >= meleeReach)
+            {
+                stale ~= id;
+                continue;
+            }
+            if (score > highest || (score == highest && (id == creature.opponentCharacter ||
+                (best != creature.opponentCharacter && id < best))))
+            {
+                highest = score;
+                best = id;
+            }
+        }
+        foreach (id; stale) creature.threat.remove(id);
+        if (creature.intimidatedUntil > simulationTime && creature.opponentCharacter in creature.threat) return;
+        creature.intimidatedUntil = 0;
+        setOpponent(creature, best);
+    }
+
     private bool returnHome(ref CreatureSpawn creature)
     {
-        creature.opponentCharacter = 0;
+        setOpponent(creature, 0);
+        creature.intimidatedUntil = 0;
+        creature.threat = null;
         if (creature.location.position != creature.home.position)
         {
             creature.returningHome = true;
@@ -677,6 +756,7 @@ final class LocalMap
     private bool advanceMelee(ref CreatureSpawn creature)
     {
         bool changed = creature.sampleWalk(simulationTime);
+        selectOpponent(creature);
         auto opponent = creature.opponentCharacter in units;
         if (!opponent || creature.returningHome) return returnHome(creature);
         auto player = *opponent;
@@ -712,6 +792,19 @@ final class LocalMap
             auto amount = creature.meleeDamage;
             if (41756 in player.timedBuffs && ++player.incomingSwings % 10 == 0)
                 amount -= amount / 2; // local glance mitigation
+            // Consume the earliest-expiring absorb first when two shields overlap.
+            while (amount)
+            {
+                TimedBuff* shield;
+                foreach (ref active; player.timedBuffs)
+                    if (active.absorption && active.expiresAt > simulationTime &&
+                        (!shield || active.expiresAt < shield.expiresAt)) shield = &active;
+                if (!shield) break;
+                auto absorbed = min(amount, shield.absorption);
+                amount -= absorbed;
+                shield.absorption -= absorbed;
+                if (!shield.absorption) removeTimedBuff(player, shield.buff.spell);
+            }
             auto damage = min(amount, player.health);
             if (damage == player.health && player.saveDeath !is null && !player.saveDeath())
                 return changed; // retry the lethal swing after the next interval
@@ -733,7 +826,7 @@ final class LocalMap
                 foreach (viewer; units)
                     if (player.id in viewer.viewers)
                         viewer.observeLife(player);
-                return returnHome(creature);
+                return creature.opponentCharacter ? true : returnHome(creature);
             }
         }
         return changed;
@@ -759,7 +852,10 @@ final class LocalMap
     void selectTarget(WorldUnit player, uint target)
     {
         synchronized (this)
-            player.selectedCreature = (target in player.visibleCreatures) !is null ? target : 0;
+        {
+            player.selectedCreature = target in player.visibleCreatures ? target : 0;
+            player.selectedAlly = target == player.id || target in player.viewers ? target : 0;
+        }
     }
 
     uint dialogCreature(WorldUnit player, uint unitId)
@@ -778,9 +874,14 @@ final class LocalMap
 
     private void publishPower(WorldUnit player)
     {
+        publishStat(player, kitFor(player.character.option.classId).resourceStat, player.power);
+    }
+
+    private void publishStat(WorldUnit player, uint stat, uint value)
+    {
         foreach (viewer; units)
-            if (viewer.observePower !is null && (viewer is player || player.id in viewer.viewers))
-                viewer.observePower(player.id, kitFor(player.character.option.classId).resourceStat, player.power);
+            if (viewer.observePower && (viewer is player || player.id in viewer.viewers))
+                viewer.observePower(player.id, stat, value);
     }
 
     private static double forwardTo(CharacterLocation origin, CharacterLocation target)
@@ -812,7 +913,7 @@ final class LocalMap
         return CastResult.ok;
     }
 
-    private void publishControl(ref CreatureSpawn npc, PeerAction action)
+    private void publishCreatureEvent(ref CreatureSpawn npc, PeerAction action)
     {
         foreach (viewer; units)
             if (npc.unitId in viewer.visibleCreatures) viewer.observeCreature(npc, action);
@@ -821,7 +922,7 @@ final class LocalMap
     private void removeControl(ref CreatureSpawn npc)
     {
         if (!npc.control.id) return;
-        publishControl(npc, PeerAction.controlRemoved);
+        publishCreatureEvent(npc, PeerAction.controlRemoved);
         npc.control = ControlEffect.init;
     }
 
@@ -830,6 +931,7 @@ final class LocalMap
         import std.uuid : randomUUID;
         bool wasWalking = target.walking;
         removeControl(target);
+        setOpponent(target, 0);
         target.die(simulationTime);
         if (wasWalking) refreshCreatureVisibility(target, true);
         CreatureKill kill;
@@ -853,7 +955,7 @@ final class LocalMap
             if (!player.health) return 0x1b;
             if (player.casting.ability || MonoTime.currTime < player.nextCast) return 0x1e;
             foreach (ref c; creaturesByWorld.get(player.location.world, null))
-                if (c.opponentCharacter == player.character.id) return 0x1e;
+                if (player.character.id in c.threat) return 0x1e;
             return 1;
         }
     }
@@ -887,9 +989,11 @@ final class LocalMap
             auto seen = hit;
             seen.impacts = null;
             foreach (impact; hit.impacts)
-                if (impact.target in viewer.visibleCreatures) seen.impacts ~= impact;
+                if (impact.target == viewer.id || impact.target in viewer.viewers || impact.target in viewer.visibleCreatures)
+                    seen.impacts ~= impact;
             if (!seesCaster && !seen.impacts.length) continue;
-            if (seen.primary != caster.id && seen.primary !in viewer.visibleCreatures)
+            if (seen.primary != caster.id && seen.primary != viewer.id && seen.primary !in viewer.viewers &&
+                seen.primary !in viewer.visibleCreatures)
             {
                 seen.primary = 0;
                 seen.destination = seen.origin;
@@ -924,7 +1028,12 @@ final class LocalMap
             auto ability = abilityFor(caster.character.option.classId, base, caster.level);
             if (!ability) return CastResult.invalidSlot;
             auto now = MonoTime.currTime;
-            if (!request.target || request.target == caster.id) request.target = caster.selectedCreature;
+            bool support = ability.support != Support.none;
+            if (support)
+            {
+                if (!request.target) request.target = caster.selectedAlly;
+            }
+            else if (!request.target || request.target == caster.id) request.target = caster.selectedCreature;
             CastResult miss;
             bool leap = ability.mechanic == Mechanic.leap;
             if (ability.mechanic == Mechanic.summon && caster.artillery.unitId) ability = &artilleryBarrage;
@@ -936,8 +1045,14 @@ final class LocalMap
             }
             auto origin = leap ? blinkDestination(caster.location) : caster.location;
             bool injection = ability.mechanic == Mechanic.injection;
-            auto targets = injection ? null : targetsFor(caster, *ability, request.target, miss, origin);
-            if (!targets.length && !injection && !leap && ability.mechanic != Mechanic.blink && ability.mechanic != Mechanic.summon &&
+            WorldUnit[] allies;
+            if (support)
+            {
+                allies = friendlyTargets(caster, *ability, request.target, party, miss);
+                if (!allies.length) return miss;
+            }
+            auto targets = injection || support ? null : targetsFor(caster, *ability, request.target, miss, origin);
+            if (!targets.length && !support && !injection && !leap && ability.mechanic != Mechanic.blink && ability.mechanic != Mechanic.summon &&
                 ability.mechanic != Mechanic.fissure && ability.mechanic != Mechanic.whirlwind) return miss;
             bool combo = ability.mechanic == Mechanic.rampage && caster.rampageUses && now < caster.rampageUntil;
             if (caster.casting.ability || now < caster.nextCast ||
@@ -952,7 +1067,8 @@ final class LocalMap
                 auto ready = ability.requiredBuff in caster.timedBuffs;
                 if (!ready || ready.expiresAt <= simulationTime) return CastResult.prerequisite;
             }
-            if (ability.mechanic == Mechanic.psiFinisher) cost = caster.power;
+            if (ability.mechanic == Mechanic.psiFinisher || ability.support == Support.reverie) cost = caster.power;
+            if (caster.focus < ability.focusCost) return CastResult.lowFocus;
 
             if (ability.charges)
             {
@@ -966,7 +1082,8 @@ final class LocalMap
             if ((leap || ability.mechanic == Mechanic.blink) && saveBlink !is null)
                 saveBlink(blinkDestination(caster.location));
             if (ability.requiredBuff) removeTimedBuff(caster, ability.requiredBuff);
-            if (caster.buff.spell == 38784 && ability.mechanic != Mechanic.analyze) removeInnate(caster);
+            bool fromStealth = caster.buff.spell == 38784;
+            if (fromStealth && ability.mechanic != Mechanic.analyze) removeInnate(caster);
             uint cooldown = ability.time.cooldownMs;
             if (cooldown) caster.cooldowns[base] = now + cooldown.msecs;
             if (ability.mechanic == Mechanic.rampage)
@@ -989,6 +1106,9 @@ final class LocalMap
                 {
                     case 43468: alternate = 76002; break;
                     case 34718: alternate = 34719; break;
+                    case 39092: alternate = 39327; break;
+                    case 39132: alternate = 39133; break;
+                    case 38507: alternate = 52707; break;
                     case 34756: alternate = 79171; break;
                     default: break;
                 }
@@ -1008,6 +1128,12 @@ final class LocalMap
             hit.destination = targets.length ? targets[0].location : hit.origin;
             hit.telegraph = ability.aim.telegraph;
             hit.school = ability.school;
+            if (support)
+            {
+                hit.beneficial = true;
+                hit.primary = allies[0].id;
+                hit.destination = allies[0].location;
+            }
             if (ability.mechanic == Mechanic.barrage)
             {
                 hit.origin = caster.artillery.location;
@@ -1032,11 +1158,35 @@ final class LocalMap
                 }
                 return CastResult.ok;
             }
+            if (ability.spell == 41275)
+                applyTimedBuff(caster, caster, 70333, 178272, 6000);
+            if (ability.spell == 39366 && fromStealth)
+                grantAbsorption(caster, caster, 63796, 160455, 5000, caster.level * 6);
             if (ability.mechanic == Mechanic.whirlwind)
                 applyTimedBuff(caster, caster, 79695, 210042, 2500);
             auto delay = ability.mechanic == Mechanic.chargedShot ? (hit.spell == 34719 ? 7100 : 8200) : ability.time.delayMs;
-            if (ability.mechanic == Mechanic.chargedShot) hit.chargeStage = 1;
+            if (hit.spell == 39133) delay = 7500;
+            if (ability.charged) hit.chargeStage = 1;
             caster.casting = ActiveCast(ability, hit, simulationTime, simulationTime + delay, ability.time.pulses, cost, report);
+            if (support)
+            {
+                caster.casting.party = party;
+                if (ability.support == Support.probes)
+                    foreach (ally; allies)
+                    {
+                        caster.casting.victims ~= ally.id;
+                        ally.probeCast = hit.id;
+                        applyTimedBuff(caster, ally, 41334, 92704, 12000);
+                    }
+                caster.currentFocus -= ability.focusCost;
+                if (!caster.nextFocusTick) caster.nextFocusTick = simulationTime + 1000;
+                publishStat(caster, 1, caster.focus);
+                if (cost)
+                {
+                    caster.power -= cost;
+                    publishPower(caster);
+                }
+            }
             if (delay)
             {
                 broadcast(caster, hit);
@@ -1044,7 +1194,7 @@ final class LocalMap
             }
             else resolvePulse(caster, caster.casting, awards);
             if (leap) relocate(caster, origin);
-            if (ability.mechanic == Mechanic.blade || leap || ability.mechanic == Mechanic.fissure ||
+            if (ability.support == Support.probes || ability.spell == 32351 || ability.mechanic == Mechanic.blade || leap || ability.mechanic == Mechanic.fissure ||
                 ability.mechanic == Mechanic.barrage)
             {
                 if (leap) caster.casting.hit.origin = origin;
@@ -1073,7 +1223,7 @@ final class LocalMap
         synchronized (this)
         {
             if (!caster.casting.ability || caster.casting.hit.id != id) return;
-            if (!cancelled && caster.casting.ability.mechanic == Mechanic.chargedShot && caster.health)
+            if (!cancelled && caster.casting.ability.charged && caster.health)
                 resolvePulse(caster, caster.casting, awards);
             else cancelCast(caster);
         }
@@ -1085,7 +1235,7 @@ final class LocalMap
         synchronized (this)
         {
             if (!caster.casting.ability || caster.casting.ability.base != base ||
-                caster.casting.ability.mechanic != Mechanic.chargedShot) return;
+                !caster.casting.ability.charged) return;
             id = caster.casting.hit.id;
         }
         stopCast(caster, id, false);
@@ -1100,6 +1250,11 @@ final class LocalMap
 
     private static uint chargeStage(uint spell, ulong held)
     {
+        if (spell == 39132 || spell == 39133)
+        {
+            uint step = spell == 39133 ? 650 : 1300;
+            return held >= step * 2 ? 3 : held >= step ? 2 : 1;
+        }
         if (spell == 34719) return held >= 1400 ? 3 : held >= 600 ? 2 : 1;
         return held >= 2400 ? 3 : held >= 1000 ? 2 : 1;
     }
@@ -1111,7 +1266,7 @@ final class LocalMap
         auto dx = target.location.position[0] - caster.location.position[0];
         auto dz = target.location.position[2] - caster.location.position[2];
         auto lateral = dx*cos(caster.location.yaw) - dz*sin(caster.location.yaw);
-        double damage = active.hit.spell == 76002 ? 13.69 : ability.damagePerLevel;
+        double damage = active.hit.spell == 76002 ? 13.69 : ability.amountPerLevel;
         final switch (ability.mechanic)
         {
             case Mechanic.rearBonus:
@@ -1156,12 +1311,142 @@ final class LocalMap
             case Mechanic.injection: case Mechanic.flameBurst: case Mechanic.atomize:
             case Mechanic.ordinary: break;
         }
+        if (ability.spell == 32351 && active.remaining < ability.time.pulses) damage = 0.67;
         if (caster.buff.spell == 42908) damage *= 1.2;
         return cast(uint)ceil(caster.level * damage);
     }
 
+    private WorldUnit[] friendlyTargets(WorldUnit caster, const ref Ability ability, uint preferred,
+        const(ulong)[] party, out CastResult miss)
+    {
+        import std.algorithm : canFind, sort;
+        auto single = ability.support == Support.targetedHeal || ability.support == Support.targetedArmor;
+        if (!preferred) preferred = caster.id;
+        miss = CastResult.noTarget;
+        WorldUnit[] targets;
+        foreach (ally; units)
+        {
+            if (single && ally.id != preferred) continue;
+            if (ally.phase != WorldUnit.Phase.spawned || ally.location.zone != caster.location.zone ||
+                ally.location.world != caster.location.world || (ally !is caster && ally.id !in caster.viewers)) continue;
+            bool grouped = party.canFind(ally.character.id);
+            if (ally !is caster && (ability.support == Support.reverie ? !grouped :
+                !grouped && ally.character.option.faction != caster.character.option.faction)) continue;
+            if (!ally.health)
+            {
+                if (single) miss = CastResult.targetDead;
+                continue;
+            }
+            if (distanceSquared(caster.location, ally.location) > ability.aim.range * ability.aim.range)
+            {
+                if (single) miss = CastResult.tooFar;
+                continue;
+            }
+            if (ability.aim.arc == 180 && forwardTo(caster.location, ally.location) < 0) continue;
+            targets ~= ally;
+        }
+        bool includeSelf = ability.support != Support.runic;
+        targets.sort!((a,b) => a !is b && ((includeSelf && a is caster) ||
+            ((!includeSelf || b !is caster) && (a.health < b.health || (a.health == b.health && a.id < b.id)))));
+        return targets[0 .. min(targets.length, ability.aim.limit)];
+    }
+
+    private void grantAbsorption(WorldUnit caster, WorldUnit ally, uint spell, uint effect, uint duration, uint amount)
+    {
+        applyTimedBuff(caster, ally, spell, effect, duration);
+        ally.timedBuffs[spell].absorption = amount;
+    }
+
+    private void resolveSupport(WorldUnit caster, ref ActiveCast state)
+    {
+        import std.algorithm : canFind;
+        auto ability = state.ability;
+        auto hit = state.hit;
+        hit.origin = caster.location;
+        hit.resolve = true;
+        hit.chargeStage = 0;
+        CastResult miss;
+        WorldUnit[] targets;
+        if (ability.support == Support.probes)
+        {
+            foreach (ally; units)
+                if (ally.probeCast == hit.id && state.victims.canFind(ally.id) && ally.health && ally.phase == WorldUnit.Phase.spawned &&
+                    ally.location.world == caster.location.world && ally.location.zone == caster.location.zone)
+                    targets ~= ally;
+        }
+        else targets = friendlyTargets(caster, *ability, hit.request.target, state.party, miss);
+        double scale = ability.amountPerLevel;
+        if (ability.support == Support.reverie)
+        {
+            immutable float[5] levels = [7.94f, 18.52f, 29.10f, 39.68f, 52.91f];
+            scale = levels[state.spent - 1];
+        }
+        if (ability.support == Support.vitality)
+        {
+            immutable float[3] levels = [14.41f, 25.22f, 36.03f];
+            scale = levels[chargeStage(hit.spell, simulationTime - state.started) - 1];
+        }
+        if (ability.support == Support.runic)
+        {
+            if (hit.spell == 52707) scale = 15.75;
+            if (hit.origin.position == state.hit.origin.position) scale *= 1.15;
+        }
+        if (hit.spell == 39327) scale = 77.49;
+        uint amount = cast(uint)ceil(scale * caster.level);
+        foreach (ally; targets)
+        {
+            Impact impact = Impact(ally.id, 0, ally.health, ally.location);
+            if (ability.support == Support.targetedArmor)
+            {
+                grantAbsorption(caster, ally, 32823, 62024, 10000, amount);
+                applyTimedBuff(caster, ally, 76766, 199192, 5000);
+            }
+            else if (ability.support == Support.runes)
+            {
+                removeTimedBuff(ally, hit.spell == 39327 ? 78708 : 78721);
+                grantAbsorption(caster, ally, hit.spell == 39327 ? 78721 : 78708,
+                    hit.spell == 39327 ? 206334 : 206315, 10000, amount);
+            }
+            else
+            {
+                impact.healing = min(amount, ally.maxHealth - ally.health);
+                impact.overheal = amount - impact.healing;
+                ally.currentHealth += impact.healing;
+                impact.health = ally.health;
+                if (impact.healing)
+                    foreach (ref mob; creaturesByWorld.get(ally.location.world, null))
+                        if (ally.character.id in mob.threat)
+                        {
+                            addThreat(mob, caster, impact.healing * 0.5);
+                            setCombat(caster, true);
+                        }
+            }
+            hit.impacts ~= impact;
+        }
+        if (targets.length && ability.powerChange > 0)
+        {
+            if (ability.support == Support.emission) caster.actuatorStacks = (caster.actuatorStacks + 1) % 3;
+            if (ability.support != Support.emission || !caster.actuatorStacks) restorePower(caster, ability.powerChange);
+        }
+        hit.finish = state.remaining == 1;
+        broadcast(caster, hit);
+        if (hit.finish) state = ActiveCast.init;
+        else
+        {
+            state.hit.begin = false;
+            state.hit.origin = caster.location;
+            --state.remaining;
+            state.due += ability.time.intervalMs;
+        }
+    }
+
     private void resolvePulse(WorldUnit caster, ref ActiveCast state, ref Award[] awards)
     {
+        if (state.ability.support != Support.none)
+        {
+            resolveSupport(caster, state);
+            return;
+        }
         auto active = state;
         auto ability = active.ability;
         auto kit = kitFor(caster.character.option.classId);
@@ -1306,11 +1591,9 @@ final class LocalMap
                         hit.impacts[$-1].control = target.control;
                     }
                 }
-                if (target.meleeDamage && !target.opponentCharacter)
-                {
-                    target.opponentCharacter = caster.character.id;
-                    target.nextSwing = simulationTime + swingInterval;
-                }
+                if (target.meleeDamage)
+                    addThreat(*target, caster, (dealt + extra) * ability.threatMultiplier *
+                        (70333 in caster.timedBuffs ? 1.01 : 1), first ? ability.intimidateMs : 0);
                 else if (target.trainingTarget) target.recoverAt = MonoTime.currTime + 5.seconds;
             }
         }
@@ -1322,7 +1605,7 @@ final class LocalMap
             hit.primary = hit.impacts[0].target;
             hit.destination = hit.impacts[0].destination;
             caster.power -= cost;
-            bool gain = ability.powerChange > 0 && last;
+            bool gain = ability.powerChange > 0 && (last || ability.powerPerHit);
             if (ability.mechanic == Mechanic.actuatorStacks)
             {
                 caster.actuatorStacks = (caster.actuatorStacks + 1) % 3;
@@ -1336,7 +1619,7 @@ final class LocalMap
         hit.finish = last;
         broadcast(caster, hit);
         foreach (target; targets)
-            if (first && target.control.castId == hit.id) publishControl(*target, PeerAction.controlApplied);
+            if (first && target.control.castId == hit.id) publishCreatureEvent(*target, PeerAction.controlApplied);
         if (caster.power != before) publishPower(caster);
         foreach (target; targets)
             if (!target.health && target.loot.itemId) dropLoot(caster, *target);
@@ -1345,6 +1628,11 @@ final class LocalMap
         else
         {
             state.hit.begin = false;
+            if (ability.spell == 32351 && first)
+            {
+                state.attached = true;
+                foreach (impact; hit.impacts) state.victims ~= impact.target;
+            }
             --state.remaining;
             state.due += active.attached ? 1000 : ability.time.intervalMs;
         }
@@ -1407,6 +1695,15 @@ final class LocalMap
         foreach (spell; owner.timedBuffs.keys) removeTimedBuff(owner, spell);
         owner.procHits = owner.incomingSwings = 0;
         owner.nextInjectionTick = 0;
+        owner.probeCast = 0;
+        foreach (ref active; owner.ongoing)
+            if (active.ability && active.ability.support == Support.probes)
+                foreach (ally; units)
+                    if (ally.probeCast == active.hit.id)
+                    {
+                        ally.probeCast = 0;
+                        removeTimedBuff(ally, 41334);
+                    }
         owner.ongoing = null;
         removeInnate(owner);
         owner.nextSurgeRecovery = 0;
@@ -1614,11 +1911,13 @@ final class LocalMap
         auto creatures = unit.location.world in creaturesByWorld;
         if (creatures)
             foreach (ref creature; *creatures)
-                if (creature.opponentCharacter == unit.character.id)
-                {
-                    creature.opponentCharacter = 0;
-                    creature.returningHome = true;
-                }
+            {
+                creature.threat.remove(unit.character.id);
+                if (creature.opponentCharacter != unit.character.id) continue;
+                creature.intimidatedUntil = 0;
+                selectOpponent(creature);
+                creature.returningHome = !creature.opponentCharacter;
+            }
     }
 
     // The test portal shares the Target Dummy's position in both copies.
@@ -1633,7 +1932,7 @@ final class LocalMap
                 distanceSquared(unit.location, portal) > 8 * 8 || MonoTime.currTime < unit.nextCast)
                 return 0;
             foreach (ref creature; creaturesByWorld.get(portal.world, null))
-                if (creature.opponentCharacter == unit.character.id) return 0;
+                if (unit.character.id in creature.threat) return 0;
 
             save(unit.location);
             foreach (id; unit.viewers.byKey) removeVisible(id);
@@ -1658,6 +1957,7 @@ final class LocalMap
                 if (other.id in unit.viewers)
                 {
                     other.viewers.remove(unit.id);
+                    if (other.selectedAlly == unit.id) other.selectedAlly = 0;
                     other.observe(PeerAction.disappeared, unit, MovementBatch.init, false);
                 }
             }
@@ -2112,4 +2412,119 @@ unittest
     assert(54913 !in outsider.timedBuffs);
     outsider.nextCast = MonoTime.init;
     assert(map.castAbility(outsider, CastRequest.init, 25692) == CastResult.prerequisite);
+}
+
+unittest
+{
+    // Exercise every tier-one grant earned at six independently of bar ordering.
+    foreach (ref kit; starterKits)
+    foreach (ref ability; kit.abilities)
+    {
+        if (ability.requiredLevel != 6) continue;
+        CreatureSpawn mob;
+        mob.location = mob.home = CharacterLocation(3460, [0f,0f,-1f], 0);
+        mob.maxHealth = mob.health = 5000;
+        mob.meleeDamage = 25;
+        auto map = new LocalMap([mob]);
+        Character c;
+        c.id = 1;
+        c.totalXp = 6280;
+        c.option.classId = kit.classId;
+        c.location = CharacterLocation(3460, [0f,0f,0f], 0);
+        auto caster = map.enter(c);
+        ++c.id;
+        auto ally = map.enter(c);
+        foreach (unit; [caster, ally])
+        {
+            unit.update(MapRequest(MapAction.ready), (loc) {});
+            map.show(unit, (action, other, movement, reset) {}, (speaker, line) {},
+                (ref const CreatureSpawn npc, PeerAction action) {}, (hit, seen) {}, (id, hp) {}, (player) {});
+        }
+        ally.currentHealth = 100;
+        caster.power = kit.maximum;
+        ref enemy = map.creaturesByWorld[3460][0];
+        CastRequest request;
+        request.target = ability.support == Support.none ? enemy.unitId : ally.id;
+        assert(map.castAbility(caster, request, ability.base, null, null, [ally.character.id]) == CastResult.ok);
+        if (ability.support == Support.vitality)
+        {
+            map.tick(2600);
+            map.releaseCharge(caster, ability.base);
+            assert(ally.health == 317); // fully charged heal, 36.03 per level
+        }
+        if (ability.support == Support.runes || ability.support == Support.targetedArmor)
+        {
+            assert(ally.timedBuffs.length && ally.health == 100);
+            map.addThreat(enemy, ally, 1);
+            map.tick(2000);
+            assert(ally.health == 100); // the shield took the swing
+            map.tick(12000);
+            assert(ally.health == 75); // the shield expired
+        }
+        else
+        {
+            map.tick(12500);
+            if (ability.support == Support.none)
+            {
+                assert(enemy.health < enemy.maxHealth);
+                assert(caster.character.id in enemy.threat);
+            }
+            else assert(ally.health > 100);
+        }
+    }
+}
+
+unittest
+{
+    CreatureSpawn spawn;
+    spawn.location = spawn.home = CharacterLocation(3460, [0f,0f,-1f], 0);
+    spawn.health = spawn.maxHealth = 5000;
+    spawn.meleeDamage = 10;
+    auto map = new LocalMap([spawn]);
+    Character c;
+    c.totalXp = 6280;
+    c.location = CharacterLocation(3460, [0f,0f,0f], 0);
+    WorldUnit join(uint cls)
+    {
+        ++c.id;
+        c.option.classId = cls;
+        auto unit = map.enter(c);
+        unit.update(MapRequest(MapAction.ready), (loc) {});
+        map.show(unit, (action, other, movement, reset) {}, (speaker, line) {},
+            (ref const CreatureSpawn npc, PeerAction action) {}, (hit, seen) {}, (id, hp) {}, (player) {});
+        return unit;
+    }
+    auto tank = join(PlayerClass.warrior);
+    auto healer = join(PlayerClass.esper);
+    ref mob = map.creaturesByWorld[3460][0];
+    map.addThreat(mob, healer, 200);
+    map.addThreat(mob, tank, 1, 4000);
+    map.addThreat(mob, healer, 100);
+    map.tick(3999);
+    assert(mob.opponentUnit == tank.id);
+    map.tick(4000);
+    assert(mob.opponentUnit == healer.id);
+    map.leave(healer);
+    assert(mob.opponentUnit == tank.id);
+    map.leave(tank);
+    map.tick(4500);
+    assert(!mob.threat.length && !mob.opponentUnit);
+
+    tank = join(PlayerClass.stalker);
+    healer = join(PlayerClass.esper);
+    CastRequest request;
+    request.target = tank.id;
+    tank.currentLocation.position[2] = 50;
+    assert(map.castAbility(healer, request, 19030) == CastResult.tooFar);
+    tank.currentLocation = healer.location;
+    tank.currentHealth = 0;
+    assert(map.castAbility(healer, request, 19030) == CastResult.targetDead);
+    tank.currentHealth = 900;
+    healer.currentFocus = 21;
+    assert(map.castAbility(healer, request, 19030) == CastResult.lowFocus);
+    healer.currentFocus = practiceFocus;
+    assert(map.castAbility(healer, request, 19030) == CastResult.ok);
+    tank.currentLocation.zone++;
+    map.tick(6000);
+    assert(tank.health == 900);
 }

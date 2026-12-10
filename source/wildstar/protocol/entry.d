@@ -5,7 +5,7 @@ import std.bitmanip : littleEndianToNative;
 import std.exception : enforce;
 import wildstar.world.character : CharacterLocation;
 import wildstar.world.creature : CreatureSpawn;
-import wildstar.world.combat : Kit, kitFor;
+import wildstar.world.combat : Kit, kitFor, usesFocus, practiceFocus;
 import wildstar.protocol.loot : writeItem;
 import wildstar.world.loot : GroundLoot, BagItem;
 import wildstar.world.map : WorldUnit, MapRequest, MapAction, MovementCommand;
@@ -41,7 +41,7 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!8(0); // premium tier
     b.put!14(0); // title
     writeUnitState(b, player.location, player.health, player.level, c.option.faction, 0,
-        player.senderTime, player.activeMotion, player.maxHealth, kitFor(c.option.classId), player.resource);
+        player.senderTime, player.activeMotion, player.maxHealth, kitFor(c.option.classId), player.resource, player.focus);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -75,10 +75,11 @@ ubyte[] groundLootCreate(const ref GroundLoot drop)
 }
 
 private void writeUnitState(ref BitWriter b, CharacterLocation location, uint health, uint level,
-    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, immutable(Kit)* kit = null, uint power = 0)
+    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, immutable(Kit)* kit = null, uint power = 0, uint focus = 0)
 {
     b.put!8(0); // unit flags
-    b.put!5(kit !is null ? 3 : 2);
+    bool hasFocus = kit && usesFocus(kit.classId);
+    b.put!5((kit !is null ? 3 : 2) + hasFocus);
     b.put!5(0); // health stat
     b.put!2(0); // integer
     b.put!32(health);
@@ -90,6 +91,12 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
         b.put!5(kit.resourceStat);
         b.put!2(1); // float
         b.putFloat(power);
+    }
+    if (hasFocus)
+    {
+        b.put!5(1);
+        b.put!2(1);
+        b.putFloat(focus);
     }
     b.put!32(senderTime);
     uint commandCount = 2; // position and facing
@@ -104,7 +111,7 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
     b.put!1(0);
     foreach (ref cmd; motion)
         if (cmd.length) writeCommand(b, cmd);
-    b.put!8((maxHealth ? 1 : 0) + (kit !is null ? 1 : 0));
+    b.put!8((maxHealth ? 1 : 0) + (kit !is null ? 1 : 0) + hasFocus);
     if (maxHealth)
     {
         b.put!8(7); // maximum health, base and current property value
@@ -116,6 +123,12 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
         b.put!8(kit.resourceStat + 7); // corresponding ResourceMax property
         b.putFloat(kit.maximum);
         b.putFloat(kit.maximum);
+    }
+    if (hasFocus)
+    {
+        b.put!8(5); // BaseFocusPool
+        b.putFloat(practiceFocus);
+        b.putFloat(practiceFocus);
     }
     b.put!7(0); // item visuals
     b.put!9(0); // active spells

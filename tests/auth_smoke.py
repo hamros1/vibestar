@@ -76,6 +76,8 @@ INNATES = {1: (30828, 46867), 2: (31779, 47866), 3: (38012, 58586),
 LEVEL_FOUR = {1: 18359, 2: 27002, 3: 28756, 4: 26038, 5: 23183, 7: 20718}
 LEVEL_FIVE = {1:(19778,33802), 2:(25951,41756), 3:(19136,32936),
               4:(25692,41496), 5:(32336,48584), 7:(30666,46690)}
+LEVEL_SIX = {1:(37245,39339,18578), 2:(20628,25472,25623), 3:(19030,19033,19218),
+             4:(25530,25579,38210), 5:(23500,23699,23892), 7:(23441,23479,23012)}
 
 DEFAULT_TEMPLATES = [1, 467, 468, 469, 470, 471, 472, 479, 480, 484, 485, 486, 487]
 
@@ -207,6 +209,7 @@ class WorldClient:
     def __init__(self, peer, stream, key):
         self.peer, self.stream, self.key = peer, stream, key
         self.combat = {}
+        self.opponents = {}
 
     def send(self, opcode, body=b"", *, nested=False, map_message=False):
         if nested or map_message:
@@ -221,6 +224,11 @@ class WorldClient:
         # Combat notifications can interleave with a solicited reply.
         while True:
             op, body = read_envelope(self.stream, 0x3dc, self.key)
+            if op == 0x908:
+                unit, target, threat = struct.unpack("<III", body)
+                assert unit and (target or not threat)
+                self.opponents[unit] = target
+                continue
             if op != 0x89a:
                 return op, body
             unit, enabled = struct.unpack("<IB", body)
@@ -608,20 +616,25 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual(entity(64 + 8 + 8 + 4 + 5), 0)  # no group or guilds
         self.assertEqual([entity(32) for _ in range(entity(6))], bones[:63])
         self.assertEqual(entity(3 + 8 + 14 + 8), 0)
-        self.assertEqual(entity(5), 3 if cls in KITS else 2)
+        has_focus = cls in (3, 4, 7)
+        self.assertEqual(entity(5), (3 if cls in KITS else 2) + has_focus)
         self.assertEqual((entity(5), entity(2), entity(32)), (0, 0, health))
         self.assertEqual((entity(5), entity(2), entity(32)), (10, 0, level))
         if cls in KITS:
             self.assertEqual((entity(5), entity(2), entity(32)), (KITS[cls][3], 1, float_bits(KITS[cls][5])))
+        if has_focus:
+            self.assertEqual((entity(5), entity(2), entity(32)), (1, 1, float_bits(1000)))
         self.assertEqual((entity(32), entity(5)), (sender_time, 2 + len(motion)))
         self.assertEqual((entity(5), entity(96), entity(1)), (2, float_bits(*position), 0))
         self.assertEqual((entity(5), entity(96), entity(1)), (14, float_bits(yaw, 0, 0), 0))
         for kind, value, width in motion:
             self.assertEqual((entity(5), entity(width)), (kind, value))
         self.assertEqual((entity(8), entity(8), entity(32), entity(32)),
-                         (2 if cls in KITS else 1, 7, float_bits(1000), float_bits(1000)))
+                         ((2 if cls in KITS else 1) + has_focus, 7, float_bits(1000), float_bits(1000)))
         if cls in KITS:
             self.assertEqual((entity(8), entity(32), entity(32)), (KITS[cls][3] + 7, float_bits(KITS[cls][4]), float_bits(KITS[cls][4])))
+        if has_focus:
+            self.assertEqual((entity(8), entity(32), entity(32)), (5, float_bits(1000), float_bits(1000)))
         self.assertEqual(entity(7 + 9 + 32), 0)
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
@@ -660,6 +673,8 @@ class AuthSmokeTest(unittest.TestCase):
                 learned += (LEVEL_FOUR[cls],)
             if level >= 5:
                 learned += (LEVEL_FIVE[cls][0],)
+            if level >= 6:
+                learned += LEVEL_SIX[cls]
             for slot, base in enumerate(bound):
                 if base:
                     op, body = client.receive()
@@ -1618,6 +1633,141 @@ class AuthSmokeTest(unittest.TestCase):
                     else:
                         r = BitFields(self.until(client, 0x247)).read
                         self.assertEqual((r(6),r(32)), (3,{1:58,3:139,4:94,5:153,7:145}[cls]))
+
+    def test_level_six_grants_and_saved_bar(self):
+        for fixture in ("local_training_target", "local_practice_bot"):
+            mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
+        mysql("UPDATE creature_template SET health=1 WHERE id=50868;"
+              "INSERT INTO creature_kill_xp VALUES (50868,1);"
+              "DELETE FROM creature_loot_template WHERE template_id=50868;"
+              "UPDATE creature_spawn SET x=0,y=0,z=-3 WHERE id IN (2,3)", self.database)
+        names = {1:"Warrior", 2:"Engineer", 3:"Esper", 4:"Medic", 5:"Stalker", 7:"Spellslinger"}
+        templates = {1:467, 2:468, 3:469, 4:470, 5:471, 7:472}
+        for cls, new in LEVEL_SIX.items():
+            with self.subTest(cls=cls):
+                self.stop()
+                mysql("UPDATE creature_spawn SET z=-3 WHERE id=3", self.database)
+                self.start()
+                account = f"six{cls}@example.test"
+                self.create_account(account, PASSWORD)
+                slots = [KITS[cls][-1][0], *new, LEVEL_FIVE[cls][0]]
+                pos = (0,0,0)
+                with self.world_session(account) as client:
+                    result, character = self.create(client, "Six " + names[cls], creation_id=templates[cls])
+                    self.assertEqual(result, 3)
+                    mysql(f"INSERT INTO character_experience VALUES ({character},6279);"
+                          f"INSERT INTO character_locations VALUES ({character},3460,5966,0,0,0,0)", self.database)
+                    record, = self.roster(client, {character:(pos,0,5966)})[0]
+                    self.assert_arrival(client, record, position=pos, yaw=0, xp=6279)
+                    _, bot = self.spawn_practice_units(client)
+                    self.bind(client, slots)
+                    r = BitFields(self.until(client, 0x19d)).read
+                    self.assertEqual((r(3),r(2),r(6)), (0,1,3))
+                    client.send(0x9a, struct.pack("<IHIB", 1, 0, bot, 1), map_message=True)
+                    r = BitFields(self.until(client, 0x1a0)).read
+                    self.assertEqual(r(32), 8)
+                    for learned in (*KITS[cls][-1], LEVEL_FOUR[cls], LEVEL_FIVE[cls][0], *new):
+                        self.assertEqual((r(18),r(4),r(3)), (learned,1,0))
+                    time.sleep(1.4)
+                    self.bind(client, slots + [KITS[cls][-1][1]])
+                    r = BitFields(self.until(client, 0x19d)).read
+                    self.assertEqual((r(3),r(2),r(6)), (0,1,0x18))
+                    self.bind(client, slots)
+                    self.until(client, 0xb2)
+                    self.until(client, 0x19d)
+                self.stop()
+                mysql("UPDATE creature_spawn SET z=-60 WHERE id=3", self.database)
+                self.start()
+                with self.world_session(account) as client:
+                    record, = self.roster(client, {character:(pos,0,5966)})[0]
+                    self.assertEqual(record[6], 6)
+                    me = self.assert_arrival(client, record, position=pos, yaw=0, xp=6280, bindings=slots)
+                    dummy, _ = self.spawn_practice_units(client)
+                    # Build the class resource before trying its spender.
+                    order = {1:(2,1,3), 2:(3,2,1), 3:(1,3,2), 4:(1,2,3),
+                             5:(1,2,3), 7:(1,2,3)}[cls]
+                    spell_ids = {1:(57694,61053,32351), 2:(34658,41275,41426), 3:(32820,32823,33181),
+                                 4:(41333,41382,58841), 5:(39157,39366,39561), 7:(39092,39132,38507)}
+                    for slot in order:
+                        spell = spell_ids[cls][slot-1]
+                        target = me if cls in (3,4,7) else dummy
+                        client.send(0x9a, struct.pack("<IHIB", 100+slot, slot, target, 1), map_message=True)
+                        r = BitFields(self.until(client, 0x7fd)).read
+                        self.assertEqual(r(32), 100+slot)
+                        cast_id = r(32)
+                        # Timed buffs have their own casts. Match the root cast's ID.
+                        for _ in range(10):
+                            r = BitFields(self.until(client, 0x7ff)).read
+                            if r(32) == cast_id:
+                                self.assertEqual(r(18), spell)
+                                break
+                        else:
+                            self.fail(f"missing spell start for {spell}")
+                        if spell == 39132:
+                            client.send(0x4db, struct.pack("<HIB", slot, me, 0), map_message=True)
+                        if spell == 41333:
+                            self.until(client, 0x247)  # first periodic heal
+                        else:
+                            for _ in range(15):
+                                if struct.unpack("<I", self.until(client, 0x7fe))[0] == cast_id:
+                                    break
+                            else:
+                                self.fail(f"missing spell finish for {spell}")
+                        time.sleep(1.55)
+
+    def test_two_player_taunt_and_heal(self):
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        mysql("UPDATE creature_template SET health=5000 WHERE id=50868;"
+              "UPDATE creature_spawn SET x=0,y=0,z=-1 WHERE id=3", self.database)
+        self.stop()
+        self.start()
+        self.create_account("healer@example.test", PASSWORD)
+        pos = (0,0,0)
+        with self.world_session() as tank, self.world_session("healer@example.test", PASSWORD) as heal:
+            def enter(client, name, template):
+                result, char = self.create(client, name, creation_id=template)
+                self.assertEqual(result, 3)
+                mysql(f"INSERT INTO character_experience VALUES ({char},6280);"
+                      f"INSERT INTO character_locations VALUES ({char},3460,5966,0,0,0,0)", self.database)
+                record, = self.roster(client, {char:(pos,0,5966)})[0]
+                me = self.assert_arrival(client, record, position=pos, yaw=0, xp=6280)
+                self.assertEqual(client(0xf2, struct.pack("<H",5966), map_message=True), (0x61,b""))
+                return me
+
+            tid = enter(tank, "Tank Stalker", 471)
+            bot = BitFields(self.until(tank, 0x262)).read(32)
+            hid = enter(heal, "Heal Esper", 469)
+            self.bind(tank, [23892])
+            self.until(tank, 0x19d)
+            self.bind(heal, [19102, 19030])
+            self.until(heal, 0x19d)
+            def cast(client, slot, target):
+                client.send(0x9a, struct.pack("<IHIB", 42, slot, target, 1), map_message=True)
+
+            def hp(client, opcode, unit, expected):
+                for _ in range(20):
+                    target, value = struct.unpack_from("<II", self.until(client, opcode))
+                    if target == unit:
+                        self.assertEqual(value, expected)
+                        return
+                self.fail("missing unit health")
+
+            heal.peer.settimeout(6)
+            cast(heal, 0, bot)
+            hp(heal, 0x92f, hid, 975)
+            hp(tank, 0x937, hid, 975)
+            self.assertEqual(heal.opponents[bot], hid)
+            cast(tank, 0, bot)
+            hp(tank, 0x92f, tid, 975)
+            hp(heal, 0x937, tid, 975)
+            self.assertEqual(tank.opponents[bot], tid)
+            self.assertEqual(heal.opponents[bot], tid)
+            heal.send(0x185, struct.pack("<I", tid), map_message=True)
+            cast(heal, 1, 0)
+            for client, opcode in ((heal, 0x937), (tank, 0x92f)):
+                r = BitFields(self.until(client, 0x247)).read
+                self.assertEqual((r(6),r(32),r(32)), (12,25,81))
+                hp(client, opcode, tid, 1000)
 
     def test_volatile_injection_party(self):
         self.create_account("party@example.test", PASSWORD)

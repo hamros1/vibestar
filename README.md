@@ -191,7 +191,26 @@ At **4,320 total XP**, the fifth action slot opens. The new ability appears in t
 
 For repeatable practice, every fourth damaging impact from a Medic with Atomize learned rolls a multi-hit, and every fourth from a Spellslinger with Flame Burst learned rolls a critical. These fixed rates and the local damage multipliers are practice settings. They can be tested on the Target Dummy with Discharge and Quick Draw.
 
-The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 5`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 8 for party-targeted casts.
+The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 6`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 8 for party-targeted casts.
+
+### Level-six tanking and healing
+
+At **6,280 total XP**, three more tier-one abilities appear in the book. Five action slots are available at this level. Put the abilities you want on your bar in the Ability Builder before engaging the Servicebot.
+
+| Class | New abilities | Practice encounter |
+| --- | --- | --- |
+| Warrior | Shield Burst, Menacing Strike, Atomic Surge | Menacing Strike builds Kinetic Energy on both hits. Shield Burst generates extra threat. Atomic Surge intimidates for four seconds and leaves periodic damage on the enemies it hit. |
+| Engineer | Particle Ejector, Hyper Wave, Flak Cannon | Flak Cannon builds Volatility, Particle Ejector spends it on a channel, and Hyper Wave takes the target’s attention for six seconds. |
+| Esper | Mind Over Body, Phantasmal Armor, Reverie | Select an injured ally for Mind Over Body, then spend Psi Points on a party heal with Reverie. Phantasmal Armor absorbs incoming damage and grants temporary interrupt armor. |
+| Medic | Mending Probes, Crisis Wave, Emission | Probes attach to allies and heal every two seconds for twelve seconds. Crisis Wave spends two actuators on a group heal. Emission rebuilds actuators as it heals. |
+| Stalker | Whiplash, Frenzy, Razor Storm | Whiplash hits twice. Frenzy spends Suit Power and gains an absorb shield when started from stealth. Razor Storm hits three times and intimidates for six seconds. |
+| Spellslinger | Runes of Protection, Vitality Burst, Runic Healing | Runes grant absorption. Hold and release Vitality Burst for a stronger heal. Runic Healing channels into the most injured ally. Spell Surge improves the shield, charge speed, or healing respectively. |
+
+World tracks threat per creature. Damage builds threat, and effective healing of a participant adds half the restored health as threat. Intimidate matches the current leader and holds the creature’s attention for its duration. If someone dies, leaves, or exceeds the leash, the creature selects another eligible participant. Nearby clients receive the target change. Solo and party play use the same rules in both server modes.
+
+Heals affect living allies in the same world instance and zone. Direct heals check range again on impact. The practice realm gives healers 1,000 Focus and restores 20 per second after spending it. Healing coefficients use the level component with zero gear power. Frenzy uses a practice absorb of six health per character level. Resource pools and active combat effects belong to the World visit.
+
+For a two-player check, have an Esper attack the Servicebot and wait for its first swing. Use Razor Storm on a Stalker in melee range. When the Stalker takes damage, select them on the Esper and cast Mind Over Body. Both clients should see the bot targeting the Stalker and the same restored health.
 
 ### Stalker combat practice
 
@@ -201,9 +220,9 @@ For Shred, select the dummy and face it within 6.5 units. Each hit deals 25 phys
 
 The local realm gives a Stalker 100 suit power on world entry or Holocrypt revival and regenerates five per second. The dummy starts at 200 health, survives at one health, and recovers fully after five seconds without a hit.
 
-For a sparring partner, apply the current schema and `sql/local_practice_bot.sql`, then restart World. The **Sabotaged Servicebot** probe bot spawns four units west of the Target Dummy in zone 5966. It stays idle until struck, follows its first attacker on level ground, and stops within 2.5 units to deal 25 damage every two seconds. Move more than 20 units from its spawn or leave the session to end the fight. The bot walks home and regains its 150 health. Six hits of Shred kill a full-health bot. Its corpse remains for four seconds, then disappears. Ten seconds after death a fresh bot appears at the saved spawn with 150 health and a new unit ID. These timers are local realm settings. Restarting World reloads a live bot from MySQL.
+For a sparring partner, apply the current schema and `sql/local_practice_bot.sql`, then restart World. The **Sabotaged Servicebot** probe bot spawns four units west of the Target Dummy in zone 5966. It stays idle until struck, follows its current threat target on level ground, and stops within 2.5 units to deal 25 damage every two seconds. Moving more than 20 units from its spawn or leaving the session removes you from its threat list. The fight ends when the list is empty. The bot walks home and regains its 150 health. Six hits of Shred kill a full-health bot. Its corpse remains for four seconds, then disappears. Ten seconds after death a fresh bot appears at the saved spawn with 150 health and a new unit ID. These timers are local realm settings. Restarting World reloads a live bot from MySQL.
 
-To test player death, hit the Servicebot once and stay in melee range. From full health its 40th swing kills the player, and it returns home. The stock death dialog offers the Holocrypt. Choosing it restores 1,000 health and movement control at the local revive point in zone 5966, near `(121.186, -880.526, -448.565)`. Nearby players see the death and revival. User records deaths in MySQL so a player who signs out while dead returns to the dialog. On revival, User saves the new location and clears the death record in one transaction.
+To test player death, hit the Servicebot once and stay in melee range. From full health its 40th unmitigated swing kills the player. When fighting a solo player, it then returns home. The stock death dialog offers the Holocrypt. Choosing it restores 1,000 health and movement control at the local revive point in zone 5966, near `(121.186, -880.526, -448.565)`. Nearby players see the death and revival. User records deaths in MySQL so a player who signs out while dead returns to the dialog. On revival, User saves the new location and clears the death record in one transaction.
 
 ### Servicebot loot
 

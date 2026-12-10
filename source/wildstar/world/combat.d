@@ -38,12 +38,21 @@ enum Mechanic
     leap, summon, blade, fissure, analyze, ignite, botShot, barrage, whirlwind, injection, reap, atomize, punish, flameBurst
 }
 
+enum Support { none, targetedHeal, targetedArmor, reverie, runes, vitality, runic, probes, crisis, emission }
+
+bool usesFocus(uint cls) pure @safe
+{
+    return cls == PlayerClass.esper || cls == PlayerClass.medic || cls == PlayerClass.spellslinger;
+}
+
+enum practiceFocus = 1000u;
+
 struct Ability
 {
     uint base, spell;
     Aim aim;
     Timing time;
-    float damagePerLevel;
+    float amountPerLevel;
     uint school = 1; // physical, technology, magic on the combat log
     int powerChange;
     uint disableMs;
@@ -51,6 +60,12 @@ struct Ability
     uint controlEffect, controlState;
     uint charges, rechargeMs;
     uint minimumPower, powerWaiverBuff, requiredBuff;
+    Support support;
+    uint focusCost;
+    float threatMultiplier = 1;
+    uint intimidateMs;
+    bool powerPerHit;
+    bool charged() const pure @safe { return mechanic == Mechanic.chargedShot || support == Support.vitality; }
     uint requiredLevel; // populated from SpellLevel at compile time
 }
 
@@ -88,7 +103,10 @@ private enum Kit[] combatKits = [
         // Kick
         Ability(38017, 58591, Aim(7, 100, 5, 168), Timing(1250, 20000, 166), 4.16, 1, disableMs: 3000, controlEffect: 140382, controlState: 8),
         Ability(18359, 32128, Aim(6, 360, 5, 3390), Timing(750, 15000, 700), 8.77, 1, 250, mechanic: Mechanic.leap),
-        Ability(19778, 33802, Aim(7, 360, 5, 173), Timing(500, 6000, 0, 5, 500), 11.52, mechanic: Mechanic.whirlwind, minimumPower: 250, powerWaiverBuff: 42908)]),
+        Ability(19778, 33802, Aim(7, 360, 5, 173), Timing(500, 6000, 0, 5, 500), 11.52, mechanic: Mechanic.whirlwind, minimumPower: 250, powerWaiverBuff: 42908),
+        Ability(37245, 57694, Aim(7, 360, 5, 1769), Timing(1000, 6000), 14.66, 2, minimumPower: 250, powerWaiverBuff: 42908, threatMultiplier: 1.5),
+        Ability(39339, 61053, Aim(7, 120, 5, 134), Timing(1250, 0, 0, 2, 250), 4.27, 1, 150, threatMultiplier: 1.5, powerPerHit: true),
+        Ability(18578, 32351, Aim(12, 360, 5, 181), Timing(1500, 20000, 0, 5, 1000), 2.49, 2, intimidateMs: 4000)]),
     Kit(2, 81347, 81353, 66, 3, 100, 0, Innate(31779, 47866, 60000, 47860, 121345, 10000, 10), [
         // Pulse Blast
         Ability(26468, 42276, Aim(25, 60, 5, 212, 2.5), Timing(1250, 0, 1250), 11.07, 1, 15, mechanic: Mechanic.generatorBeam),
@@ -97,7 +115,10 @@ private enum Kit[] combatKits = [
         // Zap
         Ability(25635, 41438, Aim(25, 0, 5, 2836, 3.5), Timing(0, 30000), 9.08, 1, disableMs: 2500, controlEffect: 125183, controlState: 0),
         Ability(27002, 42814, Aim(30, 360, 1, 0), Timing(500, 1000), 0, mechanic: Mechanic.summon),
-        Ability(25951, 41756, Aim(25, 360, 19, 14261), Timing(0, 20000), 0, mechanic: Mechanic.injection)]),
+        Ability(25951, 41756, Aim(25, 360, 19, 14261), Timing(0, 20000), 0, mechanic: Mechanic.injection),
+        Ability(20628, 34658, Aim(20, 60, 5, 284, 3), Timing(1250, 0, 500, 6, 500), 6.59, 2, -5, mechanic: Mechanic.spendPerPulse, threatMultiplier: 1.35),
+        Ability(25472, 41275, Aim(25, 60, 5, 2813, 3), Timing(0, 15000), 6.14, 2, intimidateMs: 6000),
+        Ability(25623, 41426, Aim(20, 60, 5, 2753, 3), Timing(1250, 0, 0, 5, 500), 3.42, 1, 5, threatMultiplier: 1.25, powerPerHit: true)]),
     Kit(3, 81351, 81357, 262152, 3, 5, 0, Innate(38012, 58586, 30000, 70369, 178429, 5000, 1), [
         // Telekinetic Strike
         Ability(19102, 32893, Aim(30, 0, 5, 133, 3), Timing(1000, 0, 1250), 18, 3, 1),
@@ -106,7 +127,10 @@ private enum Kit[] combatKits = [
         // Crush
         Ability(19022, 32812, Aim(25, 45, 4, 5124, 1), Timing(1250, 35000, 100), 8.94, 3, disableMs: 4000, controlEffect: 95949, controlState: 8),
         Ability(28756, 44641, Aim(30, 0, 1, 4081, 3), Timing(1250, 250, 3000), 19.61, 3, 1, mechanic: Mechanic.blade, charges: 2, rechargeMs: 12000),
-        Ability(19136, 32936, Aim(25, 0, 1, 4993, 3), Timing(1250, 8000), 27.75, 3, 1, mechanic: Mechanic.reap, minimumPower: 3)]),
+        Ability(19136, 32936, Aim(25, 0, 1, 4993, 3), Timing(1250, 8000), 27.75, 3, 1, mechanic: Mechanic.reap, minimumPower: 3),
+        Ability(19030, 32820, Aim(35, 360, 1, 4779), Timing(1250, 0, 1250), 17.51, 3, 1, support: Support.targetedHeal, focusCost: 22),
+        Ability(19033, 32823, Aim(35, 360, 1, 1103), Timing(1250, 45000), 103.41, support: Support.targetedArmor, focusCost: 149),
+        Ability(19218, 33181, Aim(25, 360, 10, 195), Timing(1250), 0, 3, -1, support: Support.reverie, focusCost: 89)]),
     Kit(4, 81348, 81354, 260, 3, 4, 4, Innate(46615, 69450, 30000, 69450, 228911, 8000), [
         // Discharge
         Ability(38201, 58832, Aim(15, 50, 5, 2462, 1), Timing(1250, 0, 410, 3, 410), 4.26, 2, 1, mechanic: Mechanic.actuatorStacks),
@@ -115,7 +139,10 @@ private enum Kit[] combatKits = [
         // Paralytic Surge
         Ability(26543, 42352, Aim(15, 62.5, 5, 2889, 1), Timing(500, 25000), 8.14, 2, disableMs: 2700, controlEffect: 96126, controlState: 0),
         Ability(26038, 41843, Aim(15, 0, 5, 2859, 5), Timing(750, 12000, 0, 4, 1000), 10.51, 2, mechanic: Mechanic.fissure),
-        Ability(25692, 41496, Aim(15, 62.5, 5, 2889, 1), Timing(500, 10000), 18.72, 2, 1, mechanic: Mechanic.atomize, requiredBuff: 54913)]),
+        Ability(25692, 41496, Aim(15, 62.5, 5, 2889, 1), Timing(500, 10000), 18.72, 2, 1, mechanic: Mechanic.atomize, requiredBuff: 54913),
+        Ability(25530, 41333, Aim(15, 180, 5, 2312), Timing(1000, 12000, 2000, 6, 2000), 8.14, 2, -1, support: Support.probes, focusCost: 73),
+        Ability(25579, 41382, Aim(17.5, 180, 5, 2833), Timing(1000, 0, 1250), 36.34, 2, -2, support: Support.crisis, focusCost: 152),
+        Ability(38210, 58841, Aim(15, 180, 5, 3063), Timing(1250, 0, 410, 3, 410), 3.41, 2, 1, support: Support.emission, focusCost: 15)]),
     Kit(5, 81349, 81355, 1048580, 5, maxSuitPower, maxSuitPower, Innate(30075, 46073, 25000, 38784, 83834, 0), [
         // Shred
         Ability(shredBase, shredSpell, Aim(shredRange, 180, 1, 0), Timing(shredCooldownMs), shredDamage, 1, 0, mechanic: Mechanic.selectedMelee),
@@ -124,7 +151,10 @@ private enum Kit[] combatKits = [
         // Stagger
         Ability(23173, 38791, Aim(8, 90, 5, 2189), Timing(750, 25000, 0, 4, 250), 3, 1, disableMs: 2500, controlEffect: 83827, controlState: 0),
         Ability(23183, 38803, Aim(20, 0, 3, 1954, 2.5), Timing(500, 60000), 0, mechanic: Mechanic.analyze),
-        Ability(32336, 48584, Aim(6.5, 90, 5, 1956, 1), Timing(750), 30.57, 1, 30, mechanic: Mechanic.punish, charges: 2, rechargeMs: 15000)]),
+        Ability(32336, 48584, Aim(6.5, 90, 5, 1956, 1), Timing(750), 30.57, 1, 30, mechanic: Mechanic.punish, charges: 2, rechargeMs: 15000),
+        Ability(23500, 39157, Aim(6.5, 90, 5, 2071), Timing(1000, 0, 0, 2, 250), 5.23, threatMultiplier: 1.25),
+        Ability(23699, 39366, Aim(6.5, 90, 5, 2174), Timing(1000, 0, 100, 5, 500), 10.3, 1, -10, mechanic: Mechanic.spendPerPulse, threatMultiplier: 1.5),
+        Ability(23892, 39561, Aim(12, 360, 10, 2237), Timing(750, 30000, 0, 3, 250), 9.68, 2, intimidateMs: 6000)]),
     Kit(7, 81350, 81356, 4104, 6, 100, 100, Innate(31213, 47273, 500, 47439, 111669, 0), [
         // Quick Draw
         Ability(27638, 43468, Aim(25, 15, 3, 3693, 3), Timing(1000, 0, 0, 4, 333), 5.5),
@@ -133,7 +163,10 @@ private enum Kit[] combatKits = [
         // Gate
         Ability(20325, 34355, Aim(20, 0, 5, 142, 4), Timing(750, 30000), 0, 1, 0, 3250, Mechanic.blink, 100836, 0),
         Ability(20718, 34756, Aim(35, 0, 5, 7117, 3), Timing(1000, 0, 1000), 2.47, 3, mechanic: Mechanic.ignite),
-        Ability(30666, 46690, Aim(35, 0, 5, 4845, 3), Timing(1000, 8000), 28.9, 3, mechanic: Mechanic.flameBurst, requiredBuff: 69706)])
+        Ability(30666, 46690, Aim(35, 0, 5, 4845, 3), Timing(1000, 8000), 28.9, 3, mechanic: Mechanic.flameBurst, requiredBuff: 69706),
+        Ability(23441, 39092, Aim(35, 360, 5, 2044), Timing(1000, 18000), 45.23, support: Support.runes, focusCost: 137),
+        Ability(23479, 39132, Aim(25, 360, 5, 2022), Timing(1000, 0, 8500), 14.41, support: Support.vitality, focusCost: 61),
+        Ability(23012, 38507, Aim(25, 360, 1, 14556), Timing(1000, 0, 500, 4, 500), 10.83, support: Support.runic, focusCost: 16)])
 ];
 
 private Kit[] progressionKits() pure @safe
@@ -202,7 +235,7 @@ ActionSet defaultSet(uint classId) @safe pure
 
 enum CastResult : ushort
 {
-    ok, prerequisite = 0x97, requiresCombat = 0x3c, requiresStealth = 0x42, lowClassPower = 0x33, lowSuitPower = 0x35, unknown = 4, cooldown = 15, invalidSlot = 20, casterDead = 0x39, noTarget = 0x5b,
+    ok, lowFocus = 0xa7, prerequisite = 0x97, requiresCombat = 0x3c, requiresStealth = 0x42, lowClassPower = 0x33, lowSuitPower = 0x35, unknown = 4, cooldown = 15, invalidSlot = 20, casterDead = 0x39, noTarget = 0x5b,
     friendly = 0x63, facing = 0x65, tooFar = 0x69, targetDead = 0x6a, evading = 0x111
 }
 
@@ -234,6 +267,7 @@ struct Impact
     ControlEffect control;
     bool critical;
     uint multiDamage;
+    uint healing, overheal;
 }
 
 struct CombatHit
@@ -245,7 +279,7 @@ struct CombatHit
     uint primary, controller;
     CharacterLocation destination;
     uint telegraph, school;
-    bool begin, resolve, finish, buffCast;
+    bool begin, resolve, finish, buffCast, beneficial;
     uint chargeStage, resetCooldown;
     ulong time;
 }

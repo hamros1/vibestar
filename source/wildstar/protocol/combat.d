@@ -163,6 +163,15 @@ ubyte[] startingStance()
     return encodeFrame(0x19f, [ubyte(0)]); // index zero in Class.tbl
 }
 
+ubyte[] creatureTarget(uint unit, uint target, uint threat)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!32(target);
+    b.put!32(threat);
+    return encodeFrame(0x908, b.bytes);
+}
+
 ubyte[] combatState(uint player, bool fighting)
 {
     BitWriter b;
@@ -403,6 +412,14 @@ ubyte[][] innateBuffState(uint player, CharacterLocation location, InnateBuff bu
         state.put!1(enabled);
         frames ~= encodeFrame(0x8f5, state.bytes);
     }
+    if (buff.spell == 76766)
+    {
+        BitWriter armor;
+        armor.put!32(player);
+        armor.put!5(21); // interrupt armor
+        armor.put!32(enabled ? 1 : 0);
+        frames ~= encodeFrame(0x938, armor.bytes);
+    }
     BitWriter b;
     if (!enabled)
     {
@@ -452,6 +469,24 @@ ubyte[][] abilityHit(const ref CombatHit hit)
     if (hit.resolve) frames ~= spellGo(hit);
     foreach (impact; hit.impacts)
     {
+        if (hit.beneficial)
+        {
+            if (impact.healing || impact.overheal)
+            {
+                BitWriter heal;
+                heal.put!6(12);
+                heal.put!32(impact.healing);
+                heal.put!32(impact.overheal);
+                heal.put!32(0);
+                heal.put!8(10);
+                heal.put!32(hit.caster);
+                heal.put!32(impact.target);
+                heal.put!18(hit.spell);
+                heal.put!4(2);
+                frames ~= encodeFrame(0x247, heal.bytes);
+            }
+            continue;
+        }
         if (hit.spell == 34355 || hit.spell == 38803) continue; // Gate only applies control
         frames ~= damageLog(hit, impact, impact.damage, false);
         if (impact.multiDamage) frames ~= damageLog(hit, impact, impact.multiDamage, true);

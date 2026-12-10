@@ -24,7 +24,9 @@ struct CreatureSpawn
     bool trainingTarget;
     uint meleeDamage;
     LootTemplate loot;
-    ulong opponentCharacter, nextSwing;
+    ulong opponentCharacter, nextSwing, intimidatedUntil;
+    uint opponentUnit;
+    double[ulong] threat; // character ID to accumulated threat in this encounter
     ControlEffect control;
     bool returningHome;
     MonoTime recoverAt;
@@ -43,7 +45,9 @@ struct CreatureSpawn
         lifeDeadline = now + corpseDurationMs;
         sampleTime = now;
         walkEnd = 0;
-        opponentCharacter = nextSwing = 0;
+        opponentCharacter = nextSwing = intimidatedUntil = 0;
+        opponentUnit = 0;
+        threat = null;
         control = ControlEffect.init;
         exposedUntil = 0;
         returningHome = false;
