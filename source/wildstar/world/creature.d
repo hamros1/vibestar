@@ -6,7 +6,8 @@ import std.math : atan2, cos, sin, sqrt, PI;
 import std.random : uniform;
 import wildstar.world.combat : ControlEffect;
 import wildstar.world.loot : LootTemplate;
-import wildstar.mysql : MySql;
+import std.exception : enforce;
+import wildstar.mysql : MySql, DbConfig;
 import wildstar.world.character : CharacterLocation;
 
 /// The database owns home. Only World advances location and the current walk.
@@ -17,17 +18,21 @@ struct CreatureSpawn
     enum absentDurationMs = 6_000;
     Life life;
     ulong lifeDeadline;
-    uint spawnId, unitId, ownerUnitId;
+    uint spawnId, templateId, unitId, ownerUnitId;
     ulong exposedUntil;
     uint creatureId, displayId, faction, level, health;
     uint maxHealth, killXp;
     bool trainingTarget;
     uint meleeDamage;
+    float[uint] detectionRadius; // keyed by the player faction
+    ulong nextDetection;
     LootTemplate[] loot;
     ulong opponentCharacter, nextSwing, intimidatedUntil;
     uint opponentUnit;
     double[ulong] threat; // character ID to accumulated threat in this encounter
-    ControlEffect control;
+    double[ulong] guardianThreat; // Geist threat, keyed by its owner
+    ControlEffect control, snare;
+    uint blindSwings;
     bool returningHome;
     MonoTime recoverAt;
     CharacterLocation home, location;
@@ -42,15 +47,25 @@ struct CreatureSpawn
     void die(ulong now)
     {
         life = Life.corpse;
+        recoverAt = MonoTime.init;
         lifeDeadline = now + corpseDurationMs;
         sampleTime = now;
         walkEnd = 0;
         opponentCharacter = nextSwing = intimidatedUntil = 0;
         opponentUnit = 0;
         threat = null;
-        control = ControlEffect.init;
+        guardianThreat = null;
+        control = snare = ControlEffect.init;
+        blindSwings = 0;
         exposedUntil = 0;
         returningHome = false;
+    }
+
+    void stopWalk(ulong now)
+    {
+        walkEnd = 0;
+        sampleTime = now;
+        nextWalk = now + 1_000;
     }
 
     void respawn(uint newUnitId, ulong now)
@@ -60,8 +75,7 @@ struct CreatureSpawn
         lifeDeadline = 0;
         health = maxHealth;
         location = home;
-        sampleTime = now;
-        nextWalk = now + 1_000;
+        stopWalk(now);
     }
 
     bool sampleWalk(ulong now)
@@ -114,18 +128,31 @@ struct CreatureSpawn
     }
 }
 
-CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
-{
-    auto rows = db.query!(`SELECT s.id,t.creature_id,t.display_id,t.faction,t.level,t.health,
+private enum spawnSelect = `SELECT s.id,t.creature_id,t.display_id,t.faction,t.level,t.health,
         s.world,s.zone,s.x,s.y,s.z,s.yaw,COALESCE(w.radius,0),training.template_id IS NOT NULL,
-        COALESCE(melee.damage,0),COALESCE(loot.item_id,0),COALESCE(loot.stack_limit,0),COALESCE(loot.quality,0),COALESCE(xp.amount,0)
+        COALESCE(melee.damage,0),COALESCE(loot.item_id,0),COALESCE(loot.stack_limit,0),COALESCE(loot.quality,0),COALESCE(xp.amount,0),s.template_id
         FROM creature_spawn s JOIN creature_template t ON t.id=s.template_id
         LEFT JOIN creature_spawn_wander w ON w.spawn_id=s.id
         LEFT JOIN creature_training_target training ON training.template_id=t.id
         LEFT JOIN creature_melee melee ON melee.template_id=t.id
         LEFT JOIN creature_loot_template loot ON loot.template_id=t.id
         LEFT JOIN creature_kill_xp xp ON xp.template_id=t.id
-        WHERE s.realm=? ORDER BY s.id,loot.item_id`)(realm);
+        WHERE s.realm=?`;
+
+CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
+{
+    auto spawns = decodeSpawns(db.query!(spawnSelect ~ " ORDER BY s.id,loot.item_id")(realm));
+    size_t[uint] indexBySpawn;
+    foreach (i, ref spawn; spawns) indexBySpawn[spawn.spawnId] = i;
+    foreach (row; db.query!(`SELECT a.spawn_id,a.player_faction,a.radius FROM creature_spawn_aggro a
+        JOIN creature_spawn s ON s.id=a.spawn_id WHERE s.realm=?`)(realm))
+        if (auto i = row[0].to!uint in indexBySpawn)
+            spawns[*i].detectionRadius[row[1].to!uint] = row[2].to!float;
+    return spawns;
+}
+
+private CreatureSpawn[] decodeSpawns(string[][] rows)
+{
     CreatureSpawn[] spawns;
     foreach (row; rows)
     {
@@ -138,6 +165,7 @@ CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
         }
         CreatureSpawn spawn;
         spawn.spawnId = id;
+        spawn.templateId = row[19].to!uint;
         spawn.creatureId = row[1].to!uint;
         spawn.displayId = row[2].to!uint;
         spawn.faction = row[3].to!uint;
@@ -158,4 +186,65 @@ CreatureSpawn[] loadCreatureSpawns(MySql db, ushort realm)
         spawns ~= spawn;
     }
     return spawns;
+}
+
+// World opens a thread-local connection for each infrequent edit. The public map
+// serializes the commit and the corresponding visibility change.
+final class CreatureSpawnStore
+{
+    private DbConfig database;
+    private ushort realm;
+
+    this(DbConfig database, ushort realm)
+    {
+        this.database = database;
+        this.realm = realm;
+    }
+
+    CreatureSpawn create(uint templateId, CharacterLocation home)
+    {
+        auto db = new MySql(database);
+        scope (exit) db.close();
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        auto inserted = db.execute!(`INSERT INTO creature_spawn (template_id,realm,world,zone,x,y,z,yaw)
+            SELECT id,?,?,?,?,?,?,? FROM creature_template WHERE id=?`)(realm, home.world, home.zone,
+            home.position[0], home.position[1], home.position[2], home.yaw, templateId);
+        if (!inserted)
+        {
+            db.execute!"ROLLBACK"();
+            return CreatureSpawn.init;
+        }
+        auto spawns = decodeSpawns(db.query!(spawnSelect ~ " AND s.id=? ORDER BY loot.item_id")(realm, db.lastId));
+        enforce(spawns.length == 1, "Could not load the new spawn");
+        db.execute!"COMMIT"();
+        return spawns[0];
+    }
+
+    bool move(uint spawnId, CharacterLocation home)
+    {
+        auto db = new MySql(database);
+        scope (exit) db.close();
+        return db.execute!(`UPDATE creature_spawn SET world=?,zone=?,x=?,y=?,z=?,yaw=? WHERE realm=? AND id=?`)(
+            home.world, home.zone, home.position[0], home.position[1], home.position[2], home.yaw, realm, spawnId) == 1;
+    }
+
+    bool setWander(uint spawnId, double radius)
+    {
+        auto db = new MySql(database);
+        scope (exit) db.close();
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        if (!db.query!"SELECT id FROM creature_spawn WHERE realm=? AND id=? FOR UPDATE"(realm, spawnId).length)
+        {
+            db.execute!"ROLLBACK"();
+            return false;
+        }
+        if (radius)
+            db.execute!(`INSERT INTO creature_spawn_wander (spawn_id,radius) VALUES (?,?)
+                ON DUPLICATE KEY UPDATE radius=VALUES(radius)`)(spawnId, radius);
+        else db.execute!"DELETE FROM creature_spawn_wander WHERE spawn_id=?"(spawnId);
+        db.execute!"COMMIT"();
+        return true;
+    }
 }

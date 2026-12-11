@@ -17,6 +17,7 @@ import wildstar.world.experience;
 import wildstar.world.loot : GroundLoot, Pickup;
 import wildstar.world.instances : InstanceMaps;
 import wildstar.world.port;
+import wildstar.world.gm : GmRequest;
 import wildstar.world.visit : SimulationVisit;
 
 /// Simulation callbacks can originate on another visit's thread or the map clock.
@@ -100,6 +101,13 @@ void listenWorker(InstanceMaps maps, string name, bool privateInstance)
         while (true)
         {
             p = nextMessage(commands);
+            if (p.opcode == Message.gmCommand)
+            {
+                auto result = visit.gmCommand(unpack!GmRequest(p.body));
+                host.exchange(Message.flush); // Deliver client updates before User posts the result.
+                sendMessage(commands, Message.reply, pack(result));
+                continue;
+            }
             if (p.opcode == Message.depart)
             {
                 sendMessage(commands, Message.reply, pack(visit.depart()));

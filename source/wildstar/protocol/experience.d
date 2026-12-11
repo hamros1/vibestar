@@ -5,7 +5,7 @@ import wildstar.protocol.frame : encodeFrame;
 
 @safe:
 
-enum XpReason : uint { kill = 2, quest = 3 }
+enum XpReason : uint { general = 0, kill = 2, quest = 3 }
 
 ubyte[] experienceGained(uint amount, XpReason reason, uint target)
 {

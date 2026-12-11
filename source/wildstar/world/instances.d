@@ -2,8 +2,7 @@ module wildstar.world.instances;
 
 import core.thread : Thread;
 import core.time : MonoTime, msecs, seconds;
-import std.algorithm : any;
-import wildstar.world.creature : CreatureSpawn;
+import wildstar.world.creature : CreatureSpawn, CreatureSpawnStore;
 import wildstar.world.map : LocalMap;
 
 /// Each resident instance has its own live units, spawns, drops and simulation clock.
@@ -18,7 +17,13 @@ final class InstanceMaps
     private CreatureSpawn[] spawns;
     private Resident[ulong] residents;
 
-    this(CreatureSpawn[] spawns) { this.spawns = spawns; }
+    private CreatureSpawnStore publicStore;
+
+    this(CreatureSpawn[] spawns, CreatureSpawnStore publicStore = null)
+    {
+        this.spawns = spawns;
+        this.publicStore = publicStore;
+    }
 
     LocalMap acquire(ulong id)
     {
@@ -27,7 +32,7 @@ final class InstanceMaps
             auto r = id in residents;
             if (!r)
             {
-                residents[id] = Resident(new LocalMap(spawns, id != 0), MonoTime.currTime);
+                residents[id] = Resident(new LocalMap(spawns, id != 0, id ? null : publicStore), MonoTime.currTime);
                 r = id in residents;
             }
             ++r.visits;
@@ -71,7 +76,7 @@ final class InstanceMaps
         {
             acquire(0);
             release(0);
-            if (!spawns.any!(s => s.wanderRadius > 0 || s.trainingTarget || s.meleeDamage)) return;
+            // A GM can add the first wandering creature after startup.
         }
         auto clock = new Thread({
             while (true)

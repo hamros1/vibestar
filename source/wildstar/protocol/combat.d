@@ -385,7 +385,7 @@ private ubyte[] spellGo(const ref CombatHit hit, InnateBuff buff = InnateBuff.in
         go.put!32(impact.target);
         go.put!8(i);
         go.put!8(i == 0 ? 1 : 0);
-        go.put!16(1);
+        go.put!16(impact.control.id ? impact.control.stacks : buff.stacks);
         go.put!4(impact.critical ? 1 : 2);
         go.put!8(buff.secondEffectId ? 2 : (impact.control.id != 0 || buff.effectId != 0));
         if (buff.effectId) writeActiveEffect(go, buff.effect, buff.effectId, buff.remainingMs);
@@ -462,6 +462,33 @@ private ubyte[] damageLog(const ref CombatHit hit, const ref Impact impact, uint
     return encodeFrame(0x247, damage.bytes);
 }
 
+ubyte[] deflectLog(uint attacker, uint target)
+{
+    BitWriter b;
+    b.put!6(17);
+    b.put!1(0);
+    b.put!32(attacker);
+    b.put!32(target);
+    b.put!18(0); // practice creature's ordinary melee swing
+    b.put!4(0); // avoid
+    return encodeFrame(0x247, b.bytes);
+}
+
+private ubyte[] healLog(const ref CombatHit hit, uint target, uint amount, uint overheal, bool multi)
+{
+    BitWriter b;
+    b.put!6(multi ? 13 : 12);
+    b.put!32(amount);
+    b.put!32(overheal);
+    b.put!32(0);
+    b.put!8(10);
+    b.put!32(hit.caster);
+    b.put!32(target);
+    b.put!18(hit.spell);
+    b.put!4(2);
+    return encodeFrame(0x247, b.bytes);
+}
+
 ubyte[][] abilityHit(const ref CombatHit hit)
 {
     ubyte[][] frames;
@@ -469,25 +496,15 @@ ubyte[][] abilityHit(const ref CombatHit hit)
     if (hit.resolve) frames ~= spellGo(hit);
     foreach (impact; hit.impacts)
     {
-        if (hit.beneficial)
+        if (hit.beneficial || impact.friendly)
         {
             if (impact.healing || impact.overheal)
-            {
-                BitWriter heal;
-                heal.put!6(12);
-                heal.put!32(impact.healing);
-                heal.put!32(impact.overheal);
-                heal.put!32(0);
-                heal.put!8(10);
-                heal.put!32(hit.caster);
-                heal.put!32(impact.target);
-                heal.put!18(hit.spell);
-                heal.put!4(2);
-                frames ~= encodeFrame(0x247, heal.bytes);
-            }
+                frames ~= healLog(hit, impact.target, impact.healing, impact.overheal, false);
+            if (impact.multiHealing || impact.multiOverheal)
+                frames ~= healLog(hit, impact.target, impact.multiHealing, impact.multiOverheal, true);
             continue;
         }
-        if (hit.spell == 34355 || hit.spell == 38803) continue; // Gate only applies control
+        if (hit.spell == 34355 || hit.spell == 38803 || hit.spell == 42676) continue; // Gate only applies control
         frames ~= damageLog(hit, impact, impact.damage, false);
         if (impact.multiDamage) frames ~= damageLog(hit, impact, impact.multiDamage, true);
         frames ~= healthChanged(impact.target, impact.health);

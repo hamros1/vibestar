@@ -28,6 +28,7 @@ struct LevelChange
 {
     ulong character;
     uint level;
+    uint unit; // Visit that received the XP, including across roster re-entry.
 }
 
 unittest

@@ -37,6 +37,26 @@ unset password
 
 The command assigns a permanent account ID and stores a random salt and SRP verifier. Logins are case-insensitive. Creating an existing login fails and preserves its credentials. New accounts can log in immediately while Auth is running.
 
+### GM commands
+
+Apply `sql/schema.sql` on upgrade. Accounts start as players. With the database settings exported,
+run `./bin/wildstar-auth --grant-gm pilot@example.test` to enable GM commands for an existing login.
+Use `--revoke-gm` to remove access. Both take effect on the next command, including during an active session.
+
+Enter commands in local chat, for example `/say .gps`. Replies go only to the caller.
+
+| Command | Behavior |
+| --- | --- |
+| `.help`, `.access whoami` | List available commands or show the account role. Available to every player. |
+| `.gps` or `.where` | Show the selected player or creature's live position, world, zone and instance. Defaults to yourself. |
+| `.npc info` | Inspect a selected creature's runtime unit ID, saved spawn and template IDs, creature ID, level, health, life state, home and wander radius. |
+| `.npc spawn <template-id>` | Create a persistent creature at your position and facing in the public realm. Use template `27379` for the local Rowsdower. |
+| `.npc move` | Move the selected public spawn to your position and facing, saving its new home. |
+| `.npc wander <radius>` | Set the selected public spawn’s idle wander radius in world units (0–9999.99). Use zero to stop wandering. |
+| `.modify level <1-50>` | Set your character to the specified level. Raising grants XP and updates learned abilities in-game. Lowering returns you to the roster to reload the lower-level spellbook and allowed bindings. Repeating the current level preserves progress. |
+| `.kill`, `.kill self` | Kill a selected player or creature, or explicitly kill yourself. A GM creature kill runs the corpse and respawn cycle without loot, XP or quest credit. |
+| `.revive`, `.revive self` | Revive the selected player or yourself at the Holocrypt. |
+
 ### Start the realm
 
 Run these commands in separate terminals with the database settings exported. Start the World worker first. User serves the roster and forwards gameplay to that worker. Auth supplies the player's realm endpoint.
@@ -113,7 +133,7 @@ While the pair is visible, World sends each player’s movement to the other. Wh
 
 ### Persistent NPC spawns
 
-World loads its realm's NPCs from MySQL at startup. Each `creature_template` identifies a build-16042 creature, display model, faction, level and health. Each `creature_spawn` gives one instance a home world, zone, position and facing. World assigns each instance a live unit ID from the same sequence as players. Each player sees an NPC appear within 128 units and disappear beyond 160 units in the same world.
+World loads its realm's NPCs from MySQL at startup. The public World applies GM spawn edits immediately. Private workers use the spawn data they loaded when they started. Each `creature_template` identifies a build-16042 creature, display model, faction, level and health. Each `creature_spawn` gives one instance a home world, zone, position and facing. World assigns each instance a live unit ID from the same sequence as players. Each player sees an NPC appear within 128 units and disappear beyond 160 units in the same world.
 
 To install the local test spawn, run these commands from the project directory in the MySQL CLI, then restart World.
 
@@ -191,7 +211,7 @@ At **4,320 total XP**, the fifth action slot opens. The new ability appears in t
 
 For repeatable practice, every fourth damaging impact from a Medic with Atomize learned rolls a multi-hit, and every fourth from a Spellslinger with Flame Burst learned rolls a critical. These fixed rates and the local damage multipliers are practice settings. They can be tested on the Target Dummy with Discharge and Quick Draw.
 
-The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 6`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 9, which carries item locations and equipment changes.
+The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 10`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 9, which carries item locations and equipment changes.
 
 ### Level-six tanking and healing
 
@@ -208,9 +228,43 @@ At **6,280 total XP**, three more tier-one abilities appear in the book. Five ac
 
 World tracks threat per creature. Damage builds threat, and effective healing of a participant adds half the restored health as threat. Intimidate matches the current leader and holds the creature’s attention for its duration. If someone dies, leaves, or exceeds the leash, the creature selects another eligible participant. Nearby clients receive the target change. Solo and party play use the same rules in both server modes.
 
-Heals affect living allies in the same world instance and zone. Direct heals check range again on impact. The practice realm gives healers 1,000 Focus and restores 20 per second after spending it. Healing coefficients use the level component with zero gear power. Frenzy uses a practice absorb of six health per character level. Resource pools and active combat effects belong to the World visit.
+Heals affect living allies in the same world instance and zone. Direct heals check range again on impact. The practice realm gives healers 1,000 Focus and restores 20 per second after spending it. Healing combines the level component with the caster’s equipped Support Power. Frenzy uses a practice absorb of six health per character level. Resource pools and active combat effects belong to the World visit.
 
 For a two-player check, have an Esper attack the Servicebot and wait for its first swing. Use Razor Storm on a Stalker in melee range. When the Stalker takes damage, select them on the Esper and cast Mind Over Body. Both clients should see the bot targeting the Stalker and the same restored health.
+
+### Level-seven class abilities
+
+At **8,920 total XP**, the Ability Builder opens slot six and grants two abilities to each class. Bind either ability out of combat. The binding persists across login and private-instance transfers.
+
+| Class | New abilities | What to try |
+| --- | --- | --- |
+| Warrior | Grapple, Jolt | Face the Servicebot from outside melee range. Grapple pulls up to two enemies into reach and roots them for 1.2 seconds. Jolt deals technology damage, generates extra threat and builds 250 Kinetic Energy on hit. |
+| Engineer | Urgent Withdrawal, Unsteady Miasma | Withdrawal hits and snares foes in front while moving you eight metres backward. Build 35 Volatility with Pulse Blast, then fire Miasma. Its field stays at the impact point for three one-second pulses and weakens foes against the caster. |
+| Esper | Bolster, Geist | Select an injured ally for eight one-second healing ticks. Summon a Geist near an enemy. It attacks every 2.25 seconds, generates its own threat and reduces damage to its owner while alive, for up to 15 seconds. |
+| Medic | Urgency, Dual Shock | Urgency moves you 20 metres forward and boosts speed for five seconds. Heal an injured player to trigger a multi-heal. Cast Dual Shock within five seconds to damage enemies, heal nearby allies and gain an actuator. |
+| Stalker | Pounce, Steadfast | Face an enemy from outside Shred range and Pounce, then Shred from the landing point. Steadfast grants three stacks of Evasion for eight seconds and has two charges. Deflecting a swing consumes one stack. |
+| Spellslinger | Flash Freeze, Dual Fire | Root enemies in front of you for four seconds. Line up an injured ally and a foe, then cast Dual Fire. Spell Surge increases both the healing and the damage. |
+
+For repeatable tests, the practice realm gives the Medic a multi-heal on every fourth effective heal at level seven. Steadfast accumulates ten percentage points of deflect chance per active stack on each incoming swing and deflects when the total reaches 100. Forced movement uses the local map’s straight-line geometry. User saves the player’s landing position, and World replicates player and creature positions to nearby clients.
+
+### Level 8–10 class abilities
+
+Each class learns one tier-one ability at level 8 (12,510 cumulative XP), two at level 9 (17,330 XP) and two at level 10 (23,860 XP). Open Ability Builder to bind them. The seventh and eighth action slots unlock at levels 9 and 10.
+
+| Class | Level 8 | Level 9 | Level 10 |
+| --- | --- | --- | --- |
+| Warrior | Polarity Field | Breaching Strikes, Savage Strike | Plasma Wall, Defense Grid |
+| Engineer | Bolt Caster | Quick Burst, Feedback | Personal Defense Unit, Obstruct Vision |
+| Esper | Telekinetic Storm | Projected Spirit, Pyrokinetic Flame | Incapacitate, Psychic Frenzy |
+| Medic | Nullifier | Devastator Probes, Triage | Magnetic Lockdown, Flash |
+| Stalker | Neutralize | Ruin, Decimate | False Retreat, Nano Virus |
+| Spellslinger | Wild Barrage | Astral Infusion, Chill | Healing Salve, Arcane Shock |
+
+Build Psi Points before Telekinetic Storm or Volatility before Bolt Caster. Breaching Strikes opens after a critical hit, Quick Burst after a multi-hit, and Feedback after a glance. World uses deterministic practice rolls. False Retreat saves both landing positions through User and gives you five seconds to return to the marker. Damage fields, attached effects, absorbs, and healing procs run on the World clock.
+
+The practice creatures have melee attacks. Abilities that also interrupt a cast, purge an enemy buff, drain Endurance, or penetrate armor need an opponent with those systems to exercise that part of the spell. Triage restores health and an Actuator on the current unshielded loadouts. Shields from equipped generators are a separate mechanic from temporary absorption.
+
+The build-16042 player grant catalog in `data/spell_catalog.csv` covers levels 1–50. Each row preserves the class, grant ID, level, prerequisite, base ability, localized name, granted spell and tier, other tiers, mechanic alternate, direct cast triggers, and direct effects. Prerequisite terms use the table’s type/comparison/object/value order. To regenerate it, run `python3 tools/export_spell_catalog.py /path/to/extracted/tables /path/to/en-US.bin`. The catalog includes conditional grants and higher tiers for reference. World enables the implemented tier-one grants in `data/ability_grants.csv`.
 
 ### Stalker combat practice
 
@@ -223,6 +277,14 @@ The local realm gives a Stalker 100 suit power on world entry or Holocrypt reviv
 For a sparring partner, apply the current schema and `sql/local_practice_bot.sql`, then restart World. The **Sabotaged Servicebot** probe bot spawns four units west of the Target Dummy in zone 5966. It stays idle until struck, follows its current threat target on level ground, and stops within 2.5 units to deal 25 damage every two seconds. Moving more than 20 units from its spawn or leaving the session removes you from its threat list. The fight ends when the list is empty. The bot walks home and regains its 150 health. Six hits of Shred kill a full-health bot. Its corpse remains for four seconds, then disappears. Ten seconds after death a fresh bot appears at the saved spawn with 150 health and a new unit ID. These timers are local realm settings. Restarting World reloads a live bot from MySQL.
 
 To test player death, hit the Servicebot once and stay in melee range. From full health its 40th unmitigated swing kills the player. When fighting a solo player, it then returns home. The stock death dialog offers the Holocrypt. Choosing it restores 1,000 health and movement control at the local revive point in zone 5966, near `(121.186, -880.526, -448.565)`. Nearby players see the death and revival. User records deaths in MySQL so a player who signs out while dead returns to the dialog. On revival, User saves the new location and clears the death record in one transaction.
+
+### A hostile encounter in zone 5966
+
+Apply `sql/schema.sql`, `sql/local_practice_bot.sql`, and `sql/local_servicebot_encounter.sql`, then restart the World workers. A second Sabotaged Servicebot stands 24 units east of the Target Dummy at (169.397, -881.608, -417.391). Approach within eight units and it chases and attacks without a player casting first. Both player factions are hostile to the bot according to build-16042 `Faction2Relationship` row 746 and the player faction parent in `Faction2`. Placement, detection distance, and the level-ground check are practice settings. The original sparring bot still waits for the first hit.
+
+World picks the nearest living, unstealthed player of an eligible faction in its zone. Stalker stealth prevents initial detection. Each World instance runs its own encounter. The sentry uses the Servicebot template’s threat, leash, respawn, loot and XP configuration, and counts toward the local kill quest.
+
+All six classes recover health after combat. Once hostile creatures have dropped the player from their threat lists and the five-second combat timeout has elapsed, the next second restores 1% of maximum health. Recovery repeats once per second up to full health. This is a local recovery rate. The owner and nearby players receive each health change.
 
 ### Servicebot loot
 
@@ -291,6 +353,7 @@ The socket suite requires the MySQL CLI and a test database account allowed to c
 dub test
 dub build -c authserver
 dub build -c worldserver
+python3 tests/test_spell_catalog.py
 python3 tests/auth_smoke.py -v
 ```
 

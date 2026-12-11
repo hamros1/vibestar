@@ -79,6 +79,18 @@ LEVEL_FIVE = {1:(19778,33802), 2:(25951,41756), 3:(19136,32936),
 LEVEL_SIX = {1:(37245,39339,18578), 2:(20628,25472,25623), 3:(19030,19033,19218),
              4:(25530,25579,38210), 5:(23500,23699,23892), 7:(23441,23479,23012)}
 
+LEVEL_SEVEN = {1:(18363,35468), 2:(20492,25680), 3:(19031,21743),
+               4:(25747,47807), 5:(26865,31976), 7:(20323,23418)}
+
+LEVEL_EIGHT_TO_TEN = {
+    1: (23328, 18580, 36860, 23169, 35526),
+    2: (20763, 25673, 26059, 28614, 34176),
+    3: (19024, 21812, 22282, 19355, 21613),
+    4: (47675, 25666, 16336, 26529, 26120),
+    5: (23218, 23221, 31937, 23587, 23694),
+    7: (20734, 21490, 27774, 23468, 30160),
+}
+
 DEFAULT_TEMPLATES = [1, 467, 468, 469, 470, 471, 472, 479, 480, 484, 485, 486, 487]
 
 
@@ -679,12 +691,16 @@ class AuthSmokeTest(unittest.TestCase):
                 learned += (LEVEL_FIVE[cls][0],)
             if level >= 6:
                 learned += LEVEL_SIX[cls]
+            if level >= 7:
+                learned += LEVEL_SEVEN[cls]
+            if level >= 8:
+                learned += LEVEL_EIGHT_TO_TEN[cls][:1 if level == 8 else 3 if level == 9 else 5]
             for slot, base in enumerate(bound):
                 if base:
                     op, body = client.receive()
                     r = BitFields(body).read
                     self.assertEqual((op, r(64), r(64), r(18), r(9), r(32)),
-                                     (0x111, (learned.index(base) << 48) | unit, 0, base, 4, slot))
+                                     (0x111, ((learned.index(base) + (learned.index(base) >= 12)) << 48) | unit, 0, base, 4, slot))
             op, body = client.receive()
             r = BitFields(body).read
             self.assertEqual((op, r(64), r(64), r(18), r(9), r(32)),
@@ -698,6 +714,14 @@ class AuthSmokeTest(unittest.TestCase):
                 op, body = client.receive()
                 r = BitFields(body).read
                 self.assertEqual((op, r(18), r(32)), (0x914, 44641 if cls == 3 else 48584, 2))
+            if level >= 7 and cls in (2,5):
+                op, body = client.receive()
+                r = BitFields(body).read
+                self.assertEqual((op, r(18), r(32)), (0x914, 34522 if cls == 2 else 48117, 2))
+            if cls == 4 and level >= 9:
+                op, body = client.receive()
+                r = BitFields(body).read
+                self.assertEqual((op, r(18), r(32)), (0x914, 29888, 2))
             op, body = client.receive()
             r = BitFields(body).read
             self.assertEqual((op, r(3), r(2), r(6), r(6)), (0x19d, 0, 1, 1, 8))
@@ -983,6 +1007,9 @@ class AuthSmokeTest(unittest.TestCase):
     def assert_chat_accepted(self, client, slot, name, unit, realm=REALM_NAME):
         op, body = client.receive()
         self.assertEqual(op, 0x1c2)
+        self.check_chat_ack(body, slot, name, unit, realm)
+
+    def check_chat_ack(self, body, slot, name, unit, realm):
         b = BitFields(body)
         self.assertEqual((b.read(16), b.read(6)), (slot, 0))
         self.assertEqual((b.read_wide(), b.read_wide()), (name, realm))
@@ -998,6 +1025,208 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((b.read_wide(), b.read(3), b.read_wide()), ("", 0, text))
         self.assertEqual((b.read(22), b.read(32), b.read(8)), (0, unit, 0))
         self.assertLess(b.size - b.offset, 8)
+
+    def gm_command(self, client, record, unit, text):
+        send_say(client, 1, text)
+        frames = {}
+        accepted = False
+        for _ in range(32):
+            op, body = client.receive()
+            if op == 0x1c2:
+                self.check_chat_ack(body, 1, record[1], unit, REALM_NAME)
+                accepted = True
+                continue
+            if op == 0x1c8:
+                self.assertTrue(accepted)
+                b = BitFields(body)
+                self.assertEqual((b.read(14), b.read(64), b.read(3), b.read(14), b.read(64)),
+                                 (2, 0, 0, 1, 0))
+                self.assertEqual((b.read_wide(), b.read_wide(), b.read(3)), ("", "", 0))
+                return b.read_wide(), frames
+            frames[op] = body
+        self.fail("No private command reply")
+
+    def test_gm_commands(self):
+        mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
+        x, y, z = START_POSITION
+        mysql(f"UPDATE creature_spawn SET x={x},y={y},z={z} WHERE id=3", self.database)
+        self.stop()
+        self.start()
+
+        def role(option):
+            subprocess.run([AUTH, option, ACCOUNT.upper()], check=True, capture_output=True,
+                           env={**os.environ, "WILDSTAR_DB_NAME": self.database})
+
+        with self.world_session() as client:
+            status, char_id = self.create(client, "Command Pilot", creation_id=471)
+            self.assertEqual(status, 3)
+            record, = self.roster(client)[0]
+            unit = self.assert_arrival(client, record)
+            self.assertEqual(client(0xf2, bytes(2), map_message=True)[0], 0x61)
+            op, body = client.receive()
+            self.assertEqual(op, 0x262)
+            npc = BitFields(body).read(32)
+
+            def command(text):
+                return self.gm_command(client, record, unit, text)
+
+            self.assertEqual(command(".access whoami")[0], "Role: player.")
+            self.assertNotIn(".kill", command(".help")[0])
+            self.assertIn("permission", command(".kill self")[0])
+            role("--grant-gm")
+            self.assertIn("GM", command(".access whoami")[0])
+            self.assertIn(".modify level", command(".help")[0])
+            self.assertIn(f"Unit {unit}, instance 0, world 3460", command(".where")[0])
+            self.assertIn("Select", command(".npc info")[0])
+            client.send(0x185, struct.pack("<I", npc), map_message=True)
+            self.assertIn(f"Unit {npc}, spawn 3, creature 39994", command(".npc info")[0])
+            self.assertIn(f"Unit {npc},", command(".gps")[0])
+            self.assertIn("Usage", command(".modify level 51")[0])
+            self.assertIn("Usage", command(".modify level -1")[0])
+            reply, frames = command(".modify level 7")
+            self.assertIn("updated", reply)
+            self.assertEqual(struct.unpack_from("<I", frames[0x1ac])[0], 8920)
+            level = BitFields(frames[0x938]).read
+            self.assertEqual((level(32), level(5), level(32)), (unit, 10, 7))
+            self.assertEqual(BitFields(frames[0x1a0]).read(32), 10)
+            self.assertEqual(mysql(f"SELECT total_xp FROM character_experience WHERE character_id={char_id}",
+                                   self.database).strip(), "8920")
+            self.assertIn("Already", command(".modify level 7")[0])
+            self.bind(client, [*KITS[5][-1], LEVEL_FOUR[5], LEVEL_FIVE[5][0], LEVEL_SEVEN[5][0]])
+            self.until(client, 0x19d)
+            self.assertIn("roster", command(".modify level 1")[0])
+            self.assertEqual(client.receive(), (0x594, b"\x01"))
+            record, = self.roster(client)[0]
+            self.assertEqual(record[6], 1)
+            saved = mysql(f"SELECT HEX(slots) FROM character_action_set WHERE character_id={char_id}", self.database)
+            self.assertEqual(struct.unpack("<8I", bytes.fromhex(saved)), (*KITS[5][-1], 0, 0, 0, 0, 0))
+            unit = self.assert_arrival(client, record, xp=0)
+            self.assertEqual(client(0xf2, bytes(2), map_message=True)[0], 0x61)
+            self.assertEqual(client.receive()[0], 0x262)
+            client.send(0x185, struct.pack("<I", npc), map_message=True)
+            self.assertIn("killed", command(".kill")[0])
+            self.assertIn("0/150, corpse", command(".npc info")[0])
+            self.assertIn("Select a player", command(".revive")[0])
+
+            self.assertIn("Player killed", command(".kill self")[0])
+            death_count = f"SELECT COUNT(*) FROM character_deaths WHERE character_id={char_id}"
+            self.assertEqual(mysql(death_count, self.database).strip(), "1")
+            self.assertIn("revived", command(".revive self")[0])
+            self.assertEqual(mysql(death_count, self.database).strip(), "0")
+            role("--revoke-gm")
+            self.assertIn("permission", command(".kill self")[0])
+
+    def test_public_spawn_edits(self):
+        # The worker is already running with no spawns. The template ID differs
+        # from Creature2's ID, and there is no existing creature to clone.
+        mysql("INSERT INTO creature_template VALUES (500,27379,21619,368,1,100)", self.database)
+        self.create_account("observer@example.test", PASSWORD)
+        with self.world_session() as gm, self.world_session("observer@example.test", PASSWORD) as observer:
+            self.create(gm, "Spawn Editor")
+            self.create(observer, "Nearby Pilot")
+            record = self.roster(gm)[0][0]
+            other = self.roster(observer)[0][0]
+            me, peer = self.assert_arrival(gm, record), self.assert_arrival(observer, other)
+            self.assertEqual(gm(0xf2, struct.pack("<H", 5966), map_message=True)[0], 0x61)
+            self.assertEqual(observer(0xf2, struct.pack("<H", 5966), map_message=True)[0], 0x61)
+            self.assert_peer_appears(gm, peer, other)
+            self.assert_peer_appears(observer, me, record)
+
+            def command(text):
+                return self.gm_command(gm, record, me, text)
+
+            self.assertIn("permission", command(".npc spawn 500")[0])
+            subprocess.run([AUTH, "--grant-gm", ACCOUNT], check=True, capture_output=True,
+                           env={**os.environ, "WILDSTAR_DB_NAME": self.database})
+            self.assertIn("Unknown creature template", command(".npc spawn 27379")[0])
+            self.assertIn("Select", command(".npc move")[0])
+            self.assertIn("Usage", command(".npc spawn 4294967296")[0])
+            for radius in ("-1", "nan", "10000", "1.234"):
+                self.assertIn("Radius", command(".npc wander " + radius)[0])
+
+            reply, frames = command(".npc spawn 500")
+            saved = int(mysql("SELECT id FROM creature_spawn", self.database))
+            unit = BitFields(frames[0x262]).read(32)
+            self.assertIn(f"spawn {saved}, unit {unit}", reply)
+            self.assertEqual(observer.receive(), (0x262, frames[0x262]))
+            gm.send(0x185, struct.pack("<I", unit), map_message=True)
+            self.assertIn("template 500", command(".npc info")[0])
+
+            home = (40., -855., -550.)
+            gm.send(0x635, struct.pack("<I", me), map_message=True)
+            gm.send(0x637, movement((2, float_bits(*home), 97)), map_message=True)
+            self.assertEqual(observer.receive()[0], 0x638)
+            reply, frames = command(".npc move")
+            self.assertIn(f"Moved spawn {saved}", reply)
+            self.assertEqual(observer.receive(), (0x638, frames[0x638]))
+            self.assertIn("XYZ (40.000, -855.000, -550.000)", command(".gps")[0])
+            self.assertEqual(tuple(map(float, mysql(
+                "SELECT x,y,z,world,zone FROM creature_spawn", self.database).split())), (*home, 3460, 5966))
+            self.assertIn("3.25", command(".npc wander 3.25")[0])
+            self.assertEqual(struct.unpack_from("<I", self.until(gm, 0x638))[0], unit)
+            self.assertEqual(struct.unpack_from("<I", self.until(observer, 0x638))[0], unit)
+            reply, frames = command(".npc wander 0")
+            self.assertIn("0.00", reply)
+            self.assertEqual(observer.receive(), (0x638, frames[0x638]))
+            self.assertEqual(mysql("SELECT COUNT(*) FROM creature_spawn_wander", self.database).strip(), "0")
+            self.assertIn("2.50", command(".npc wander 2.50")[0])
+
+        if os.environ.get("WILDSTAR_TEST_STANDALONE"):
+            self.stop()
+            self.start()
+        else:
+            self.worker_process.kill()
+            self.worker_process.communicate(timeout=5)
+            self.processes.remove(self.worker_process)
+            self.start_worker()
+        with self.world_session() as gm:
+            me = self.assert_arrival(gm, record, position=home)
+            self.assertEqual(gm(0xf2, struct.pack("<H", 5966), map_message=True)[0], 0x61)
+            unit = BitFields(self.until(gm, 0x262)).read(32)
+            gm.send(0x185, struct.pack("<I", unit), map_message=True)
+            info = self.gm_command(gm, record, me, ".npc info")[0]
+            self.assertIn(f"spawn {saved}, creature 27379", info)
+            self.assertIn("home (40.000, -855.000, -550.000), wander 2.50", info)
+            self.assertEqual(struct.unpack_from("<I", self.until(gm, 0x638))[0], unit)
+
+    def test_gm_selected_player(self):
+        other, password = "observer@example.test", "observer password"
+        self.create_account(other, password)
+        subprocess.run([AUTH, "--grant-gm", ACCOUNT], check=True, capture_output=True,
+                       env={**os.environ, "WILDSTAR_DB_NAME": self.database})
+        with self.world_session() as gm, self.world_session(other, password) as player:
+            self.create(gm, "Realm Guide")
+            self.create(player, "Sector Pilot")
+            guide, pilot = self.roster(gm)[0][0], self.roster(player)[0][0]
+            aid, bid = self.assert_arrival(gm, guide), self.assert_arrival(player, pilot)
+            self.assertEqual(gm(0xf2, bytes(2), map_message=True)[0], 0x61)
+            self.assertEqual(player(0xf2, bytes(2), map_message=True)[0], 0x61)
+            self.assert_peer_appears(player, aid, guide)
+            self.assert_peer_appears(gm, bid, pilot)
+            gm.send(0x185, struct.pack("<I", bid), map_message=True)
+            send_say(gm, 1, ".kill")
+            self.assert_chat_accepted(gm, 1, guide[1], aid)
+            for _ in range(3):  # health, death state, pose
+                self.assertNotEqual(gm.receive()[0], 0x1c8)
+            self.assert_chat_received(gm, "Player killed.", (0, ""), 0, channel=2)
+            query = "SELECT character_id FROM character_deaths"
+            self.assertEqual(mysql(query, self.database).strip(), str(pilot[0]))
+            # A regular player's next message synchronizes its stream. No GM command or
+            # private reply may have been broadcast to it between the death frames.
+            send_say(player, 1, ".access whoami")
+            while True:
+                op, _ = player.receive()
+                if op == 0x1c2:
+                    break
+                self.assertNotEqual(op, 0x1c8)
+            self.assert_chat_received(player, "Role: player.", (0, ""), 0, channel=2)
+            send_say(gm, 2, ".revive")
+            self.assert_chat_accepted(gm, 2, guide[1], aid)
+            self.assertEqual(gm.receive()[0], 0x638)  # Holocrypt pose
+            self.assertEqual(gm.receive(), (0x937, struct.pack("<IIB", bid, 1000, 0)))
+            self.assertEqual(gm.receive()[0], 0x88c)
+            self.assert_chat_received(gm, "Player revived.", (0, ""), 0, channel=2)
+            self.assertEqual(mysql(query, self.database).strip(), "")
 
     def test_local_say(self):
         def ready(client, unit):
@@ -1719,6 +1948,167 @@ class AuthSmokeTest(unittest.TestCase):
                                 self.fail(f"missing spell finish for {spell}")
                         time.sleep(1.55)
 
+    def test_level_eight_to_ten_books_and_saved_slots(self):
+        mysql((ROOT / "sql/local_training_target.sql").read_text(), self.database)
+        x, y, z = START_POSITION
+        mysql(f"UPDATE creature_spawn SET x={x-3*math.sin(START_YAW)},y={y},"
+              f"z={z-3*math.cos(START_YAW)},zone=0 WHERE id=2", self.database)
+        self.stop()
+        self.start()
+        for cls, template in zip(LEVEL_EIGHT_TO_TEN, range(467, 473)):
+            grants = LEVEL_EIGHT_TO_TEN[cls]
+            account = f"kit{cls}@example.test"
+            self.create_account(account, PASSWORD)
+            with self.world_session(account) as client:
+                status, char = self.create(client, "Ability " + ("Warrior", "Engineer", "Esper", "Medic", "Stalker", "Spellslinger")[template - 467], creation_id=template)
+                self.assertEqual(status, 3)
+            saved = None
+            for level, xp, last_slot, new in ((8, 12510, 5, grants[:1]),
+                    (9, 17330, 6, grants[1:3]), (10, 23860, 7, grants[3:])):
+                with self.subTest(cls=cls, level=level):
+                    mysql(f"REPLACE INTO character_experience VALUES ({char},{xp})", self.database)
+                    with self.world_session(account) as client:
+                        record, = self.roster(client)[0]
+                        self.assertEqual(record[6], level)
+                        self.assert_arrival(client, record, xp=xp, bindings=saved)
+                        self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+                        if level < 10:
+                            self.bind(client, [grants[1 if level == 8 else 3]])
+                            r = BitFields(self.until(client, 0x19d)).read
+                            self.assertEqual((r(3), r(2), r(6)), (0, 1, 3))
+                        for base in new:
+                            saved = [0] * last_slot + [base]
+                            self.bind(client, saved)
+                            r = BitFields(self.until(client, 0x19d)).read
+                            self.assertEqual((r(3), r(2), r(6)), (0, 1, 1))
+            with self.world_session(account) as client:
+                record, = self.roster(client)[0]
+                me = self.assert_arrival(client, record, xp=23860, bindings=saved)
+                self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+                dummy, = struct.unpack_from("<I", self.until(client, 0x262))
+                client.send(0x9a, struct.pack("<IHIB", 101, 7, me if cls in (1, 4) else dummy, 1),
+                            map_message=True)
+                r = BitFields(self.until(client, 0x7fd)).read
+                self.assertEqual(r(32), 101)
+                cast_id = r(32)
+                r = BitFields(self.until(client, 0x7ff)).read
+                self.assertEqual((r(32), r(18)), (cast_id, {1:54475, 2:51605, 3:36009,
+                                                           4:41926, 5:39361, 7:46160}[cls]))
+
+    def test_level_seven_grants_and_sixth_slot(self):
+        for fixture in ("local_training_target", "local_practice_bot"):
+            mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
+        mysql("UPDATE creature_template SET health=1 WHERE id=50868;"
+              "INSERT INTO creature_kill_xp VALUES (50868,1);"
+              "DELETE FROM creature_loot_template WHERE template_id=50868;"
+              "UPDATE creature_spawn SET x=141 WHERE id=2", self.database)
+        pos = (145,-882,-417)
+        yaw = 1.5
+        clustered = not os.environ.get("WILDSTAR_TEST_STANDALONE")
+        templates = {1:467, 2:468, 3:469, 4:470, 5:471, 7:472}
+        names = {1:"Warrior", 2:"Engineer", 3:"Esper", 4:"Medic", 5:"Stalker", 7:"Spellslinger"}
+        for cls, (first, second) in LEVEL_SEVEN.items():
+            with self.subTest(cls=cls):
+                self.stop()
+                self.start(private_workers=("_private",))
+                account = f"seven{cls}@example.test"
+                self.create_account(account, PASSWORD)
+                slots = [KITS[cls][-1][0], 0, 0, 0, 0, first]
+                with self.world_session(account) as client:
+                    status, char = self.create(client, "Seven " + names[cls], creation_id=templates[cls])
+                    self.assertEqual(status, 3)
+                    mysql(f"INSERT INTO character_experience VALUES ({char},8919);"
+                          f"INSERT INTO character_locations VALUES ({char},3460,5966,145,-882,-417,1.5)", self.database)
+                    record, = self.roster(client, {char:(pos,yaw,5966)})[0]
+                    self.assert_arrival(client, record, position=pos, yaw=yaw, xp=8919)
+                    _, bot = self.spawn_practice_units(client)
+                    self.bind(client, [first])
+                    r = BitFields(self.until(client, 0x19d)).read
+                    self.assertEqual((r(3),r(2),r(6)), (0,1,3))
+                    client.send(0x9a, struct.pack("<IHIB",1,0,bot,1), map_message=True)
+                    r = BitFields(self.until(client, 0x1a0)).read
+                    self.assertEqual(r(32), 10)
+                    for base in (*KITS[cls][-1], LEVEL_FOUR[cls], LEVEL_FIVE[cls][0], *LEVEL_SIX[cls], first, second):
+                        self.assertEqual((r(18),r(4),r(3)), (base,1,0))
+                    time.sleep(1.45)
+                    for base in (second, first):
+                        slots[5] = base
+                        self.bind(client, slots)
+                        r = BitFields(self.until(client, 0x19d)).read
+                        self.assertEqual((r(3),r(2),r(6),r(6)), (0,1,1,8))
+                        for index, expected in enumerate(slots):
+                            r(4+9)
+                            self.assertEqual((r(32),r(32)), (index,expected))
+                with self.world_session(account) as client:
+                    record, = self.roster(client, {char:(pos,yaw,5966)})[0]
+                    self.assertEqual(record[6], 7)
+                    def enter(transfer):
+                        me = self.assert_arrival(client, record, position=pos, yaw=yaw, xp=8920,
+                                                 transfer=transfer, bindings=slots)
+                        client.send(0x635, struct.pack("<I",me), map_message=True)
+                        dummy, _ = self.spawn_practice_units(client)
+                        return me, dummy
+                    me, dummy = enter(False)
+                    if clustered:
+                        send_say(client, 1, "!portal")
+                        self.until(client, 0x639)
+                        me, dummy = enter(True)
+                    client.send(0x9a, struct.pack("<IHIB",77,5, me if cls == 3 else dummy,1), map_message=True)
+                    r = BitFields(self.until(client, 0x7fd)).read
+                    self.assertEqual(r(32),77)
+                    cast_id = r(32)
+                    spells = {1:32132, 2:34522, 3:32821, 4:41551, 5:42676, 7:34353}
+                    for _ in range(10):
+                        r = BitFields(self.until(client, 0x7ff)).read
+                        if r(32) == cast_id:
+                            self.assertEqual(r(18),spells[cls])
+                            break
+                    else:
+                        self.fail("missing slot-six cast")
+
+    def test_grapple_and_pounce_replicate_melee_position(self):
+        mysql((ROOT / "sql/local_training_target.sql").read_text(), self.database)
+        mysql("UPDATE creature_spawn SET x=0,y=0,z=-12 WHERE id=2", self.database)
+        self.stop()
+        self.start()
+        self.create_account("pounce@example.test", PASSWORD)
+        with self.world_session() as warrior, self.world_session("pounce@example.test", PASSWORD) as stalker:
+            def enter(client, name, template, z):
+                _, char = self.create(client, name, creation_id=template)
+                mysql(f"INSERT INTO character_experience VALUES ({char},8920);"
+                      f"INSERT INTO character_locations VALUES ({char},3460,5966,0,0,{z},0)", self.database)
+                record, = self.roster(client, {char:((0,0,z),0,5966)})[0]
+                me = self.assert_arrival(client, record, position=(0,0,z), yaw=0, xp=8920)
+                self.assertEqual(client(0xf2, struct.pack("<H",5966), map_message=True), (0x61,b""))
+                return char, me
+            _, wid = enter(warrior, "Pull Pilot", 467, 0)
+            dummy = BitFields(self.until(warrior, 0x262)).read(32)
+            char, sid = enter(stalker, "Leap Pilot", 471, 10)
+            self.bind(warrior, [18363])
+            self.until(warrior, 0x19d)
+            self.bind(stalker, [23148,26865])
+            self.until(stalker, 0x19d)
+            def shared(op):
+                packet = self.until(warrior, op)
+                self.assertEqual(self.until(stalker, op), packet)
+                return BitFields(packet).read
+            warrior.send(0x9a, struct.pack("<IHIB",1,0,dummy,1), map_message=True)
+            r = shared(0x638)
+            self.assertEqual(r(32),dummy)
+            r(32+1+1+5+5+32+5+97+5+32)
+            self.assertEqual((r(5),r(96)), (2,float_bits(0,0,-1.5)))
+            stalker.send(0x9a, struct.pack("<IHIB",2,1,dummy,1), map_message=True)
+            r = shared(0x638)
+            self.assertEqual((r(32),r(32),r(1),r(1),r(5)), (sid,0,1,1,6))
+            r(5+32+5+1+5+1+5+32)
+            self.assertEqual((r(5),r(96)), (2,float_bits(0,0,0)))
+            self.assertEqual(tuple(map(float,mysql(f"SELECT x,y,z FROM character_locations WHERE character_id={char}",
+                                                  self.database).split())), (0,0,0))
+            time.sleep(0.8)
+            stalker.send(0x9a, struct.pack("<IHIB",3,0,dummy,1), map_message=True)
+            r = shared(0x937)
+            self.assertEqual((r(32),r(32)), (dummy,134))
+
     def test_two_player_taunt_and_heal(self):
         mysql((ROOT / "sql/local_practice_bot.sql").read_text(), self.database)
         mysql("UPDATE creature_template SET health=5000 WHERE id=50868;"
@@ -2017,6 +2407,46 @@ class AuthSmokeTest(unittest.TestCase):
                 r = BitFields(body).read
                 self.assertEqual((op, r(32), r(5), r(32)), (0x935, me, 5, float_bits(power)))
 
+    def test_servicebot_proximity_and_player_recovery(self):
+        for fixture in ("local_practice_bot", "local_servicebot_encounter", "local_servicebot_encounter"):
+            mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
+        self.stop()
+        self.start()
+        self.create_account("observer@example.test", PASSWORD)
+        start = (145., -881.608, -417.391)
+        near = (168., *start[1:])
+        with self.world_session() as a, self.world_session("observer@example.test", PASSWORD) as b:
+            def enter(client, name):
+                _, char = self.create(client, name)
+                mysql(f"INSERT INTO character_locations VALUES ({char},3460,5966,{start[0]},{start[1]},{start[2]},0)",
+                      self.database)
+                record, = self.roster(client, {char:(start,0,5966)})[0]
+                me = self.assert_arrival(client, record, position=start, yaw=0)
+                self.assertEqual(client(0xf2, struct.pack("<H",5966), map_message=True)[0], 0x61)
+                client.send(0x635, struct.pack("<I", me), map_message=True)
+                return me
+
+            me = enter(a, "Field Scout")
+            bots = [struct.unpack_from("<I", self.until(a, 0x262))[0] for _ in range(2)]
+            enter(b, "Field Medic")
+            self.until(b, 0x8b8)
+            for _ in bots:
+                self.until(b, 0x262)
+            a.peer.settimeout(10)
+            b.peer.settimeout(10)
+            a.send(0x637, movement((2, float_bits(*near), 97)), map_message=True)
+            self.assertEqual(self.until(a, 0x92f), struct.pack("<II", me, 975) + bytes(3))
+            self.assertEqual(self.until(b, 0x937), struct.pack("<IIB", me, 975, 0))
+            self.assertEqual(a.opponents.get(bots[1]), me)
+            self.assertTrue(a.combat.get(me))
+            self.assertFalse(a.opponents.get(bots[0]))  # the sparring bot waited
+            a.send(0x637, movement((2, float_bits(*start), 97), clock=2000), map_message=True)
+            for hp in (985, 995, 1000):
+                self.assertEqual(self.until(a, 0x92f), struct.pack("<II", me, hp) + bytes(3))
+                self.assertEqual(self.until(b, 0x937), struct.pack("<IIB", me, hp, 0))
+            self.assertFalse(a.combat[me])
+            self.assertEqual(a.opponents[bots[1]], 0)
+
     def test_melee_retaliation_and_leash(self):
         seed = (ROOT / "sql/local_practice_bot.sql").read_text()
         # Exercise the upgrade on realms that already seeded the old scenery creature.
@@ -2142,9 +2572,10 @@ class AuthSmokeTest(unittest.TestCase):
         self.start()
         self.create_account("observer@example.test", "observer password")
 
-        def bot_create(client, health):
-            op, body = client.receive()
-            self.assertEqual(op, 0x262)
+        def bot_create(client, health, body=None):
+            if body is None:
+                op, body = client.receive()
+                self.assertEqual(op, 0x262)
             read = BitFields(body).read
             unit = read(32)
             self.assertEqual((read(6), read(18)), (0, 39994))
@@ -2219,10 +2650,26 @@ class AuthSmokeTest(unittest.TestCase):
                 client.peer.settimeout(12)
                 self.assertEqual(client.receive(), (0x355, struct.pack("<IB", bot, 0)))
             rejected(a, aid, 0x5b)  # despawn cleared the selection
-            replacement, pos = bot_create(a, 150)
+            # The player's recovery and the creature's respawn have independent clocks.
+            def recover_and_respawn(client, owner):
+                hp = attacker_health
+                spawn = None
+                while hp < 1000 or spawn is None:
+                    op, body = client.receive()
+                    if op == 0x262:
+                        self.assertIsNone(spawn)
+                        spawn = bot_create(client, 150, body)
+                    else:
+                        self.assertEqual(op, 0x92f if owner else 0x937)
+                        next_hp = min(hp + 10, 1000)
+                        self.assertEqual(struct.unpack_from("<II", body), (aid, next_hp))
+                        hp = next_hp
+                return spawn
+
+            replacement, pos = recover_and_respawn(a, True)
             self.assertNotEqual(replacement, bot)
             self.assertLess(math.dist(pos, home), 0.001)
-            self.assertEqual(bot_create(b, 150), (replacement, pos))
+            self.assertEqual(recover_and_respawn(b, False), (replacement, pos))
             # The drop outlives the corpse, belongs to its killer, and pays out once.
             request = struct.pack("<IIB", source, item, 0)
             b.send(0x14f, request, map_message=True)
@@ -2665,6 +3112,11 @@ class AuthSmokeTest(unittest.TestCase):
                 return arriving
 
             aid = cross(True)
+            subprocess.run([AUTH, "--grant-gm", ACCOUNT], check=True, capture_output=True,
+                           env={**os.environ, "WILDSTAR_DB_NAME": self.database})
+            for text in (".npc spawn 27379", ".npc move", ".npc wander 0"):
+                self.assertIn("public realm", self.gm_command(a, alpha, aid, text)[0])
+            self.assertEqual(mysql("SELECT COUNT(*) FROM creature_spawn", self.database).strip(), "0")
             send_say(a, 2, "Private room")
             self.assert_chat_accepted(a, 2, alpha[1], aid)
             send_whisper(a, 3, bravo[1], "Across instances")

@@ -5,6 +5,11 @@ CREATE TABLE IF NOT EXISTS player_accounts (
     srp_verifier BINARY(128) NOT NULL
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS account_gm (
+    account_id INT UNSIGNED PRIMARY KEY,
+    FOREIGN KEY (account_id) REFERENCES player_accounts(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS realm_tickets (
     owner VARBINARY(1024) PRIMARY KEY,
     account_id INT UNSIGNED NOT NULL,
@@ -93,6 +98,15 @@ CREATE TABLE IF NOT EXISTS creature_spawn (
 CREATE TABLE IF NOT EXISTS creature_spawn_wander (
     spawn_id INT UNSIGNED PRIMARY KEY,
     radius DECIMAL(6,2) UNSIGNED NOT NULL CHECK (radius > 0),
+    FOREIGN KEY (spawn_id) REFERENCES creature_spawn(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- Detection is opt-in per spawn and player faction. Reactive creatures have no rows.
+CREATE TABLE IF NOT EXISTS creature_spawn_aggro (
+    spawn_id INT UNSIGNED NOT NULL,
+    player_faction SMALLINT UNSIGNED NOT NULL,
+    radius DECIMAL(6,2) UNSIGNED NOT NULL CHECK (radius > 0),
+    PRIMARY KEY (spawn_id, player_faction),
     FOREIGN KEY (spawn_id) REFERENCES creature_spawn(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 

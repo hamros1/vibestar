@@ -8,8 +8,9 @@ import wildstar.world.combat;
 import wildstar.world.loot;
 import wildstar.world.character : Character, CharacterLocation;
 import wildstar.world.experience;
+import wildstar.world.gm : GmAction, GmRequest;
 import wildstar.world.quest : CreatureKill;
-import wildstar.world.creature : CreatureSpawn;
+import wildstar.world.creature : CreatureSpawn, CreatureSpawnStore;
 
 enum MovementKind : uint
 {
@@ -51,12 +52,14 @@ struct MapRequest
 
 enum MapEvent { none, entered, logoutStarted, left, portal }
 
-enum PeerAction { appeared, moved, disappeared, relocated, controlApplied, controlRemoved, innateApplied, innateRemoved, combatChanged, opponentChanged, gearChanged }
+enum PeerAction { creatureDied, appeared, moved, disappeared, relocated, controlApplied, controlRemoved, innateApplied, innateRemoved, combatChanged, opponentChanged, gearChanged, deflected }
 private struct TimedBuff
 {
     InnateBuff buff;
     ulong expiresAt;
-    uint absorption;
+    uint absorption, procAmount;
+    ulong nextProc;
+    ReportKill report;
 }
 
 private alias ObserveBuff = void delegate(WorldUnit, InnateBuff, bool);
@@ -82,7 +85,8 @@ private struct ActiveCast
     uint remaining, spent;
     ReportKill report;
     uint[] victims;
-    bool attached;
+    bool attached, fromStealth;
+    ulong[uint] afflictionEnds;
     const(ulong)[] party;
 }
 
@@ -99,6 +103,7 @@ final class WorldUnit
     CharacterLocation location() const @safe { return currentLocation; }
     enum uint maxHealth = 1000;
     private uint currentHealth = maxHealth;
+    private ulong nextHealthTick;
     uint health() const @safe { return currentHealth; }
 
     private enum Phase { loading, spawned, loggingOut }
@@ -112,6 +117,7 @@ final class WorldUnit
     private Observe observe;
     private ObserveLife observeLife;
     private bool delegate() saveDeath;
+    private ReportLocation saveRevival;
     private void delegate(const ref GroundLoot, LootEvent) observeLoot;
     private bool[uint] visibleLoot;
     private ObserveCreature observeCreature;
@@ -134,7 +140,10 @@ final class WorldUnit
     private void delegate(uint, uint) observeCharges;
     private TimedBuff[uint] timedBuffs;
     private ObserveBuff observeBuff;
-    private uint procHits, incomingSwings;
+    private CharacterLocation retreatMarker;
+    private ulong nextDecimateReset;
+    private uint procHits, incomingSwings, healRolls, evasionRoll;
+    private uint bolsterCast;
     private ulong nextInjectionTick, injectionEnds;
 
     void showTimedBuffs(ObserveBuff observer)
@@ -151,6 +160,7 @@ final class WorldUnit
     private InnateBuff buff;
     private ulong buffEnds, nextInnatePulse, nextSurgeRecovery, combatUntil;
     bool fighting() const @safe { return combatUntil != 0; }
+    private bool stealthed() const @safe { return buff.spell == 38784; }
     InnateBuff innateBuff() const @safe
     {
         InnateBuff result = buff;
@@ -158,10 +168,10 @@ final class WorldUnit
             cast(uint)(buffEnds > map.simulationTime ? buffEnds - map.simulationTime : 0);
         return result;
     }
-    private CreatureSpawn artillery;
-    private uint artilleryTarget;
-    private ulong nextBotShot;
-    private ReportKill botCredit;
+    private CreatureSpawn pet;
+    private uint petTarget;
+    private ulong nextPetAttack, petDeadline;
+    private ReportKill petCredit;
     private MonoTime[uint] cooldowns;
     private uint rampageUses, actuatorStacks;
     private MonoTime rampageUntil;
@@ -169,6 +179,7 @@ final class WorldUnit
     private void delegate(uint, uint, uint) observePower;
     uint resource() const @safe { return power; }
     private uint selectedCreature, selectedAlly, probeCast;
+    bool seesCreature(uint target) const @safe { return (target in visibleCreatures) !is null; }
     bool seesPlayer(uint target) const @safe { return target == id || (target in viewers) !is null; }
     private bool[uint] visibleCreatures;
     private Hear hear;
@@ -242,17 +253,20 @@ final class WorldUnit
 
     MapEvent update(MapRequest request, ReportLocation report)
     {
-        CharacterLocation before, after;
-        MapEvent event;
-        synchronized (map)
+        synchronized (this)
         {
-            before = currentLocation;
-            event = apply(request);
-            after = currentLocation;
+            CharacterLocation before, after;
+            MapEvent event;
+            synchronized (map)
+            {
+                before = currentLocation;
+                event = apply(request);
+                after = currentLocation;
+            }
+            // Keep the unit lock through persistence while other map visits keep moving.
+            if (before != after) report(after);
+            return event;
         }
-        // Only the owning session writes positions, in input order.
-        if (before != after) report(after);
-        return event;
     }
 
     private MapEvent apply(MapRequest request)
@@ -304,20 +318,16 @@ final class WorldUnit
         return MapEvent.none;
     }
 
-    void revive(ReportLocation saveRevival)
+    bool revive(ReportLocation save)
     {
-        // While dead the map accepts no movement or hits. Only this session can revive.
-        CharacterLocation destination;
-        synchronized (map)
+        // Order the revival after any outstanding movement save on the target visit.
+        synchronized (this) synchronized (map)
         {
-            if (health || phase != Phase.spawned) return;
+            if (health || phase != Phase.spawned || map.units.get(character.id, null) !is this) return false;
             enum localHolocrypt = CharacterLocation(3460, [121.1861f, -880.52594f, -448.56503f],
                 -1.6206311f, 5966);
-            destination = location.world == localHolocrypt.world ? localHolocrypt : location;
-        }
-        saveRevival(destination);
-        synchronized (map)
-        {
+            auto destination = location.world == localHolocrypt.world ? localHolocrypt : location;
+            save(destination);
             currentLocation = destination;
             currentHealth = maxHealth;
             if (focus < practiceFocus)
@@ -339,6 +349,7 @@ final class WorldUnit
                 map.publishPower(this);
             }
             map.updateVisibility(this, MovementBatch.init, true);
+            return true;
         }
     }
 }
@@ -356,8 +367,11 @@ final class LocalMap
     private enum swingInterval = 2_000;
     private CreatureSpawn[][ushort] creaturesByWorld;
 
-    this(CreatureSpawn[] spawns, bool privateInstance = false)
+    private CreatureSpawnStore spawnStore;
+
+    this(CreatureSpawn[] spawns, bool privateInstance = false, CreatureSpawnStore spawnStore = null)
     {
+        this.spawnStore = spawnStore;
         // Keep stale selection and control IDs from resolving to units on the other worker.
         enum firstPrivateId = 0x4000_0000u;
         lastUnit = privateInstance ? firstPrivateId - 1 : 0;
@@ -511,14 +525,14 @@ final class LocalMap
         }
 
         foreach (owner; units)
-            if (owner.artillery.unitId && owner.location.world == unit.location.world)
-                updateCreatureVisibility(unit, owner.artillery, false);
-        if (unit.artillery.unitId && (batch.commands.length || revived))
+            if (owner.pet.unitId && owner.location.world == unit.location.world)
+                updateCreatureVisibility(unit, owner.pet, false);
+        if (unit.pet.unitId && !unit.petDeadline && (batch.commands.length || revived))
         {
-            unit.artillery.location = unit.location;
-            unit.artillery.location.position[0] += 1;
-            unit.artillery.sampleTime = simulationTime;
-            refreshCreatureVisibility(unit.artillery, true);
+            unit.pet.location = unit.location;
+            unit.pet.location.position[0] += 1;
+            unit.pet.sampleTime = simulationTime;
+            refreshCreatureVisibility(unit.pet, true);
         }
         foreach (ref drop; drops)
             updateLootVisibility(unit, drop);
@@ -585,7 +599,7 @@ final class LocalMap
                         pool.next += count * pool.interval;
                         if (unit.observeCharges) unit.observeCharges(spell, pool.remaining);
                     }
-                    tickArtillery(unit, awards);
+                    tickPet(unit, awards);
                     for (size_t i = unit.ongoing.length; i-- > 0;)
                     {
                         ref effect = unit.ongoing[i];
@@ -629,27 +643,42 @@ final class LocalMap
                         advanceRespawn(creature);
                         continue;
                     }
-                    if (creature.trainingTarget && !creature.meleeDamage && creature.health < creature.maxHealth &&
-                        MonoTime.currTime >= creature.recoverAt)
+                    if (creature.trainingTarget && creature.recoverAt != MonoTime.init && MonoTime.currTime >= creature.recoverAt)
                     {
+                        creature.recoverAt = MonoTime.init;
+                        if (creature.location.position != creature.home.position || creature.walking)
+                        {
+                            creature.location = creature.home;
+                            creature.stopWalk(milliseconds);
+                            refreshCreatureVisibility(creature, true);
+                        }
                         creature.health = creature.maxHealth;
                         foreach (viewer; units)
                             if (creature.unitId in viewer.visibleCreatures)
                                 viewer.observeHealth(creature.unitId, creature.health);
                     }
+                    if (creature.snare.id && creature.snare.expiresAt <= milliseconds)
+                        removeControl(creature, true);
                     if (creature.control.id)
                     {
-                        if (creature.control.expiresAt > milliseconds) continue;
-                        removeControl(creature);
+                        if (creature.control.expiresAt <= milliseconds) removeControl(creature);
+                        else if (creature.control.state != 2 && creature.control.state != 15 &&
+                            creature.control.state != 24) continue;
                     }
+                    if (!creature.opponentCharacter && !creature.returningHome && creature.meleeDamage &&
+                        creature.detectionRadius.length && milliseconds >= creature.nextDetection)
+                        detectPlayer(creature);
                     bool changed;
                     if (creature.opponentCharacter || creature.returningHome)
-                        changed = advanceMelee(creature);
-                    else if (creature.wanderRadius)
+                        changed = advanceMelee(creature, awards);
+                    else if (creature.wanderRadius && creature.control.state != 2)
                         changed = creature.advance(milliseconds);
                     else continue;
                     refreshCreatureVisibility(creature, changed);
                 }
+            foreach (unit; units)
+                if (unit.health && unit.phase == WorldUnit.Phase.spawned && unit.observeHealth)
+                    updateCombatRecovery(unit);
         }
     }
 
@@ -679,27 +708,66 @@ final class LocalMap
 
     private void setOpponent(ref CreatureSpawn creature, ulong id)
     {
-        if (creature.opponentCharacter == id) return;
+        uint target;
+        if (id)
+        {
+            auto owner = units[id];
+            bool guardian = owner.petDeadline && creature.intimidatedUntil <= simulationTime &&
+                creature.guardianThreat.get(id, 0) > creature.threat.get(id, 0);
+            target = guardian ? owner.pet.unitId : owner.id;
+        }
+        if (creature.opponentCharacter == id && creature.opponentUnit == target) return;
         creature.opponentCharacter = id;
-        creature.opponentUnit = id ? units[id].id : 0;
+        creature.opponentUnit = target;
         publishCreatureEvent(creature, PeerAction.opponentChanged);
     }
 
-    private void addThreat(ref CreatureSpawn creature, WorldUnit player, double amount, uint intimidateMs = 0)
+    private void addThreat(ref CreatureSpawn creature, WorldUnit player, double amount, uint intimidateMs = 0, bool guardian = false)
     {
         if (!creature.meleeDamage || creature.returningHome || creature.life != CreatureSpawn.Life.alive) return;
         auto id = player.character.id;
-        double score = creature.threat.get(id, 0) + amount;
+        if (guardian) creature.guardianThreat[id] = creature.guardianThreat.get(id, 0) + amount;
+        double score = creature.threat.get(id, 0) + (guardian ? 0 : amount);
         if (intimidateMs)
         {
             foreach (other; creature.threat) if (other > score) score = other;
+            foreach (other; creature.guardianThreat) if (other > score) score = other;
             creature.intimidatedUntil = simulationTime + intimidateMs;
         }
         creature.threat[id] = score;
+        setCombat(player, true);
         if (!creature.opponentCharacter) creature.nextSwing = simulationTime + swingInterval;
-        if (intimidateMs || !creature.opponentCharacter ||
-            (creature.intimidatedUntil <= simulationTime && score > creature.threat.get(creature.opponentCharacter, 0)))
-            setOpponent(creature, id);
+        if (intimidateMs) setOpponent(creature, id);
+        else selectOpponent(creature);
+    }
+
+    private static bool inEncounter(WorldUnit player, const ref CreatureSpawn creature)
+    {
+        return player && player.health && player.phase == WorldUnit.Phase.spawned &&
+            player.location.world == creature.home.world && player.location.zone == creature.home.zone &&
+            distanceSquared(player.location, creature.home) <= leashRadius * leashRadius &&
+            abs(player.location.position[1] - creature.home.position[1]) < meleeReach;
+    }
+
+    private void detectPlayer(ref CreatureSpawn creature)
+    {
+        creature.nextDetection = simulationTime + 500;
+        WorldUnit nearest;
+        double best;
+        foreach (candidate; units)
+        {
+            auto radius = creature.detectionRadius.get(candidate.character.option.faction, 0f);
+            if (!radius || !candidate.observeHealth || candidate.stealthed || !inEncounter(candidate, creature))
+                continue;
+            auto distance = distanceSquared(candidate.location, creature.location);
+            if (distance <= radius * radius && (!nearest || distance < best ||
+                (distance == best && candidate.character.id < nearest.character.id)))
+            {
+                nearest = candidate;
+                best = distance;
+            }
+        }
+        if (nearest) addThreat(creature, nearest, 1);
     }
 
     private void selectOpponent(ref CreatureSpawn creature)
@@ -710,14 +778,13 @@ final class LocalMap
         foreach (id, score; creature.threat)
         {
             auto player = units.get(id, null);
-            if (!player || !player.health || player.phase != WorldUnit.Phase.spawned ||
-                player.location.world != creature.home.world || player.location.zone != creature.home.zone ||
-                distanceSquared(player.location, creature.home) > leashRadius * leashRadius ||
-                abs(player.location.position[1] - creature.home.position[1]) >= meleeReach)
+            if (!inEncounter(player, creature))
             {
                 stale ~= id;
                 continue;
             }
+            import std.algorithm : max;
+            score = max(score, creature.guardianThreat.get(id, 0));
             if (score > highest || (score == highest && (id == creature.opponentCharacter ||
                 (best != creature.opponentCharacter && id < best))))
             {
@@ -725,17 +792,27 @@ final class LocalMap
                 best = id;
             }
         }
-        foreach (id; stale) creature.threat.remove(id);
+        foreach (id; stale)
+        {
+            creature.threat.remove(id);
+            creature.guardianThreat.remove(id);
+        }
         if (creature.intimidatedUntil > simulationTime && creature.opponentCharacter in creature.threat) return;
         creature.intimidatedUntil = 0;
         setOpponent(creature, best);
     }
 
-    private bool returnHome(ref CreatureSpawn creature)
+    private void clearThreat(ref CreatureSpawn creature)
     {
         setOpponent(creature, 0);
         creature.intimidatedUntil = 0;
         creature.threat = null;
+        creature.guardianThreat = null;
+    }
+
+    private bool returnHome(ref CreatureSpawn creature)
+    {
+        clearThreat(creature);
         if (creature.location.position != creature.home.position)
         {
             creature.returningHome = true;
@@ -756,14 +833,31 @@ final class LocalMap
         return true;
     }
 
-    private bool advanceMelee(ref CreatureSpawn creature)
+    private enum fieldRadius = 6.5f;
+
+    private bool insideMiasma(WorldUnit caster, const ref CreatureSpawn foe)
+    {
+        foreach (ref field; caster.ongoing)
+        {
+            if (!field.ability || field.ability.mechanic != Mechanic.miasma) continue;
+            auto center = field.hit.destination;
+            if (foe.location.world == center.world && foe.location.zone == center.zone &&
+                distanceSquared(foe.location, center) <= fieldRadius * fieldRadius &&
+                simulationTime < field.started + field.ability.time.pulses * field.ability.time.intervalMs)
+                return true;
+        }
+        return false;
+    }
+
+    private bool advanceMelee(ref CreatureSpawn creature, ref Award[] awards)
     {
         bool changed = creature.sampleWalk(simulationTime);
         selectOpponent(creature);
         auto opponent = creature.opponentCharacter in units;
         if (!opponent || creature.returningHome) return returnHome(creature);
         auto player = *opponent;
-        auto target = player.location;
+        bool guardian = creature.opponentUnit == player.pet.unitId && player.petDeadline != 0;
+        auto target = guardian ? player.pet.location : player.location;
         if (target.world != creature.home.world || target.zone != creature.home.zone ||
             distanceSquared(target, creature.home) > leashRadius * leashRadius ||
             abs(target.position[1] - creature.home.position[1]) >= meleeReach ||
@@ -776,25 +870,96 @@ final class LocalMap
         {
             // These practice spawns walk on their home plane. Replan when the
             // target moves appreciably so observers can interpolate each leg.
+            if (creature.control.state == 2) return changed; // roots allow attacks within reach
             auto point = target.position;
             point[1] = creature.home.position[1];
             auto previous = creature.destination;
             if (creature.walking && abs(point[0]-previous[0]) < 0.25 &&
                 abs(point[2]-previous[2]) < 0.25) return false;
-            creature.walkTo(point, 4);
+            float speed = 4;
+            if (creature.snare.id)
+                speed *= creature.snare.tableId == 106884 ? 1f - 0.30f * creature.snare.stacks :
+                    creature.snare.tableId == 100011 ? 0.65f : creature.snare.tableId == 100017 ? 0.45f : 0.75f;
+            creature.walkTo(point, speed);
             return true;
         }
         auto facing = dx || dz ? atan2(-dx, -dz) : creature.location.yaw;
         changed = changed || creature.walking || abs(facing - creature.location.yaw) > 0.01;
         creature.walkEnd = 0;
         creature.location.yaw = facing;
+        if (creature.control.id && creature.control.state == 24) return changed;
         if (simulationTime >= creature.nextSwing)
         {
             creature.nextSwing = simulationTime + swingInterval;
             setCombat(player, true);
             auto amount = creature.meleeDamage;
-            if (41756 in player.timedBuffs && ++player.incomingSwings % 10 == 0)
-                amount -= amount / 2; // local glance mitigation
+            if (guardian)
+            {
+                player.pet.health -= min(amount, player.pet.health);
+                foreach (viewer; units)
+                    if (player.pet.unitId in viewer.visibleCreatures) viewer.observeHealth(player.pet.unitId, player.pet.health);
+                if (!player.pet.health) dismissPet(player);
+                return changed;
+            }
+            if (creature.control.state == 15 && ++creature.blindSwings % 5 == 0)
+            {
+                publishCreatureEvent(creature, PeerAction.deflected);
+                return changed;
+            }
+            if (insideMiasma(player, creature)) amount = cast(uint)ceil(amount * 0.80);
+            if (70277 in player.timedBuffs) amount = cast(uint)ceil(amount * 0.85);
+            if (auto evasion = 87860 in player.timedBuffs)
+            {
+                player.evasionRoll += evasion.buff.stacks * 10;
+                if (player.evasionRoll >= 100)
+                {
+                    player.evasionRoll -= 100;
+                    publishCreatureEvent(creature, PeerAction.deflected);
+                    if (evasion.buff.stacks == 1) removeTimedBuff(player, 87860);
+                    else
+                    {
+                        uint remaining = cast(uint)(evasion.expiresAt - simulationTime);
+                        applyTimedBuff(player, player, 87860, 229930, remaining, 229938, 0, evasion.buff.stacks - 1);
+                    }
+                    amount = 0;
+                    if (simulationTime >= player.nextDecimateReset && player.cooldowns.remove(31937))
+                    {
+                        player.nextDecimateReset = simulationTime + 3000;
+                        CombatHit reset;
+                        reset.caster = player.id;
+                        reset.resetCooldown = ClassSpell.decimate;
+                        player.observeHit(reset, true);
+                    }
+                }
+            }
+            if (ClassSpell.defenseGrid in player.timedBuffs) amount = cast(uint)ceil(amount * 0.79);
+            if (44521 in player.timedBuffs) amount = cast(uint)ceil(amount * 0.74);
+            if (48113 in player.timedBuffs) amount = cast(uint)ceil(amount * 0.9);
+            ++player.incomingSwings;
+            if (amount && ((41756 in player.timedBuffs && player.incomingSwings % 10 == 0) ||
+                (ClassSpell.plasmaWall in player.timedBuffs && player.incomingSwings % 5 < 2) ||
+                (abilityFor(player.character.option.classId, 26059, player.level) && player.incomingSwings % 10 == 0)))
+            {
+                amount -= amount / 2;
+                if (abilityFor(player.character.option.classId, 26059, player.level))
+                    applyTimedBuff(player, player, 70459, 178861, 5000);
+                if (auto wall = ClassSpell.plasmaWall in player.timedBuffs)
+                {
+                    CombatHit counter;
+                    counter.id = ++lastCast;
+                    counter.caster = player.id;
+                    counter.primary = creature.unitId;
+                    counter.spell = plasmaCounter.spell;
+                    counter.origin = player.location;
+                    counter.destination = creature.location;
+                    counter.school = plasmaCounter.school;
+                    counter.begin = true;
+                    ActiveCast retaliation = ActiveCast(&plasmaCounter, counter, simulationTime, simulationTime, 1, 0, wall.report);
+                    retaliation.attached = true;
+                    retaliation.victims = [creature.unitId];
+                    resolvePulse(player, retaliation, awards);
+                }
+            }
             // Consume the earliest-expiring absorb first when two shields overlap.
             while (amount)
             {
@@ -809,30 +974,165 @@ final class LocalMap
                 if (!shield.absorption) removeTimedBuff(player, shield.buff.spell);
             }
             auto damage = min(amount, player.health);
-            if (damage == player.health && player.saveDeath !is null && !player.saveDeath())
-                return changed; // retry the lethal swing after the next interval
-            player.currentHealth -= damage;
-            player.observeHealth(player.id, player.health);
-            foreach (viewer; units)
-                if (player.id in viewer.viewers)
-                    viewer.observeHealth(player.id, player.health);
-            if (!player.health)
-            {
-                if (player.casting.ability) cancelCast(player);
-                clearCombatEffects(player);
-                player.hasControl = false;
-                player.onPlatform = false;
-                player.motion[] = MovementCommand.init;
-                player.selectedCreature = 0;
-                releaseOpponents(player);
-                player.observeLife(player);
-                foreach (viewer; units)
-                    if (player.id in viewer.viewers)
-                        viewer.observeLife(player);
+            if (damagePlayer(player, damage) && !player.health)
                 return creature.opponentCharacter ? true : returnHome(creature);
+            if (damage && player.health)
+            {
+                foreach (spell; [39386u, 45100u])
+                    if (auto salve = spell in player.timedBuffs)
+                        if (simulationTime >= salve.nextProc)
+                        {
+                            CombatHit proc;
+                            proc.id = ++lastCast;
+                            proc.caster = salve.buff.caster;
+                            proc.primary = player.id;
+                            proc.spell = spell == 45100 ? 45103 : 39127;
+                            proc.origin = proc.destination = player.location;
+                            proc.resolve = proc.finish = proc.beneficial = true;
+                            WorldUnit healer = player;
+                            foreach (candidate; units)
+                                if (candidate.id == proc.caster) { healer = candidate; break; }
+                            proc.impacts = [healTarget(healer, player, salve.procAmount)];
+                            broadcast(healer, proc);
+                            salve.nextProc = simulationTime + 2000;
+                            return changed;
+                        }
             }
         }
         return changed;
+    }
+
+    private bool damagePlayer(WorldUnit player, uint damage)
+    {
+        if (damage == player.health && player.saveDeath !is null && !player.saveDeath()) return false;
+        player.currentHealth -= damage;
+        publishHealth(player);
+        if (!player.health)
+        {
+            if (player.casting.ability) cancelCast(player);
+            clearCombatEffects(player);
+            player.hasControl = false;
+            player.onPlatform = false;
+            player.motion[] = MovementCommand.init;
+            player.selectedCreature = 0;
+            releaseOpponents(player);
+            player.observeLife(player);
+            foreach (viewer; units)
+                if (player.id in viewer.viewers) viewer.observeLife(player);
+        }
+        return true;
+    }
+
+    string gmCommand(WorldUnit actor, GmRequest request, ulong instance)
+    {
+        import std.format : format;
+        WorldUnit player;
+        WorldUnit.ReportLocation revival;
+        synchronized (this)
+        {
+            if (actor.phase != WorldUnit.Phase.spawned) return "Enter the world first.";
+            CreatureSpawn* npc;
+            if (request.self) player = actor;
+            else if (actor.selectedCreature && actor.seesCreature(actor.selectedCreature))
+            {
+                foreach (ref creature; creaturesByWorld.get(actor.location.world, null))
+                    if (creature.unitId == actor.selectedCreature) { npc = &creature; break; }
+            }
+            else if (actor.selectedAlly && actor.seesPlayer(actor.selectedAlly))
+            {
+                foreach (other; units)
+                    if (other.id == actor.selectedAlly) { player = other; break; }
+            }
+            switch (request.action)
+            {
+                case GmAction.gps:
+                    if (!player && !npc && actor.selectedCreature) return "Select a player or a creature spawn.";
+                    if (!player) player = actor;
+                    auto location = npc ? npc.location : player.location;
+                    return format("Unit %s, instance %s, world %s, zone %s, XYZ (%.3f, %.3f, %.3f), facing %.3f",
+                        npc ? npc.unitId : player.id, instance, location.world, location.zone,
+                        location.position[0], location.position[1], location.position[2], location.yaw);
+                case GmAction.npcInfo:
+                    if (!npc) return "Select a visible creature spawn.";
+                    return format("Unit %s, spawn %s, creature %s, level %s, health %s/%s, %s" ~
+                        ", template %s, home (%.3f, %.3f, %.3f), wander %.2f",
+                        npc.unitId, npc.spawnId, npc.creatureId, npc.level, npc.health, npc.maxHealth, npc.life,
+                        npc.templateId, npc.home.position[0], npc.home.position[1], npc.home.position[2], npc.wanderRadius);
+                case GmAction.npcSpawn: case GmAction.npcMove: case GmAction.npcWander:
+                    if (instance || spawnStore is null) return "Spawn editing requires the public realm.";
+                    return editSpawn(actor, npc, request);
+                case GmAction.kill:
+                    if (npc)
+                    {
+                        if (npc.life != CreatureSpawn.Life.alive) return "Creature is already dead.";
+                        npc.health = 0;
+                        defeated(*npc);
+                        publishCreatureEvent(*npc, PeerAction.creatureDied);
+                        return "Creature killed.";
+                    }
+                    if (!player) return "Select a visible unit or use .kill self.";
+                    if (!player.health) return "Player is already dead.";
+                    return damagePlayer(player, player.health) ? "Player killed." : "Could not save player death.";
+                case GmAction.revive:
+                    if (npc || (!request.self && actor.selectedCreature)) return "Select a player or use .revive self.";
+                    if (!player) player = actor;
+                    if (player.health) return "Player is already alive.";
+                    if (player.phase != WorldUnit.Phase.spawned) return "Player is leaving the world.";
+                    revival = player.saveRevival;
+                    break;
+                default: throw new Exception("Invalid World GM command");
+            }
+        }
+        return player.revive(revival) ? "Player revived." : "Player is no longer awaiting revival.";
+    }
+
+    // Called under the map lock. Publish only after the saved edit succeeds.
+    private string editSpawn(WorldUnit actor, CreatureSpawn* npc, GmRequest request)
+    {
+        import std.format : format;
+        import std.stdio : stderr;
+        import wildstar.mysql : DbError;
+        try
+        {
+            if (request.action == GmAction.npcSpawn)
+            {
+                if (lastUnit == unitLimit) return "World unit IDs exhausted.";
+                auto spawn = spawnStore.create(request.templateId, actor.location);
+                if (!spawn.spawnId) return format("Unknown creature template %s.", request.templateId);
+                spawn.unitId = allocateUnitId();
+                spawn.stopWalk(simulationTime);
+                creaturesByWorld[spawn.home.world] ~= spawn;
+                refreshCreatureVisibility(spawn, false);
+                return format("Created spawn %s, unit %s, from template %s.", spawn.spawnId, spawn.unitId, spawn.templateId);
+            }
+            if (!npc) return "Select a visible creature spawn.";
+            if (request.action == GmAction.npcMove)
+            {
+                if (!spawnStore.move(npc.spawnId, actor.location)) return "The saved spawn no longer exists.";
+                clearThreat(*npc);
+                npc.returningHome = false;
+                npc.home = npc.location = actor.location;
+                npc.stopWalk(simulationTime);
+                refreshCreatureVisibility(*npc, true);
+                return format("Moved spawn %s to your position.", npc.spawnId);
+            }
+
+            if (!spawnStore.setWander(npc.spawnId, request.radius)) return "The saved spawn no longer exists.";
+            npc.wanderRadius = cast(float)request.radius;
+            if (npc.life == CreatureSpawn.Life.alive && !npc.opponentCharacter && !npc.returningHome)
+            {
+                bool wasWalking = npc.walking;
+                npc.sampleWalk(simulationTime);
+                npc.stopWalk(simulationTime);
+                if (wasWalking) refreshCreatureVisibility(*npc, true);
+            }
+            return format("Spawn %s wander radius is %.2f.", npc.spawnId, request.radius);
+        }
+        catch (DbError e)
+        {
+            stderr.writefln("Creature spawn edit failed: %s", e.msg);
+            return "Could not save the spawn edit.";
+        }
     }
 
     void say(WorldUnit speaker, ChatLine line)
@@ -922,11 +1222,26 @@ final class LocalMap
             if (npc.unitId in viewer.visibleCreatures) viewer.observeCreature(npc, action);
     }
 
-    private void removeControl(ref CreatureSpawn npc)
+    private void publishControl(ref CreatureSpawn npc, ControlEffect effect, PeerAction event)
     {
-        if (!npc.control.id) return;
-        publishCreatureEvent(npc, PeerAction.controlRemoved);
-        npc.control = ControlEffect.init;
+        // Observers serialize the individual effect that changed.
+        auto snapshot = npc;
+        snapshot.control = effect;
+        publishCreatureEvent(snapshot, event);
+    }
+
+    private void removeControl(ref CreatureSpawn npc, bool snare = false)
+    {
+        auto slot = snare ? &npc.snare : &npc.control;
+        if (!slot.id) return;
+        publishControl(npc, *slot, PeerAction.controlRemoved);
+        if (snare && npc.walking)
+        {
+            npc.sampleWalk(simulationTime);
+            npc.walkEnd = 0;
+            refreshCreatureVisibility(npc, true);
+        }
+        *slot = ControlEffect.init;
     }
 
     private CreatureKill defeated(ref CreatureSpawn target)
@@ -934,6 +1249,7 @@ final class LocalMap
         import std.uuid : randomUUID;
         bool wasWalking = target.walking;
         removeControl(target);
+        removeControl(target, true);
         setOpponent(target, 0);
         target.die(simulationTime);
         if (wasWalking) refreshCreatureVisibility(target, true);
@@ -957,8 +1273,7 @@ final class LocalMap
             if (player.phase != WorldUnit.Phase.spawned || kitFor(player.character.option.classId) is null) return 0x17;
             if (!player.health) return 0x1b;
             if (player.casting.ability || MonoTime.currTime < player.nextCast) return 0x1e;
-            foreach (ref c; creaturesByWorld.get(player.location.world, null))
-                if (player.character.id in c.threat) return 0x1e;
+            if (onThreatList(player)) return 0x1e;
             return 1;
         }
     }
@@ -1020,7 +1335,7 @@ final class LocalMap
     }
 
     CastResult castAbility(WorldUnit caster, CastRequest request, uint base, ReportKill report = null,
-        WorldUnit.ReportLocation saveBlink = null, const(ulong)[] party = null)
+        WorldUnit.ReportLocation savePosition = null, const(ulong)[] party = null)
     {
         Award[] awards;
         scope (success) reportAwards(awards);
@@ -1039,14 +1354,14 @@ final class LocalMap
             else if (!request.target || request.target == caster.id) request.target = caster.selectedCreature;
             CastResult miss;
             bool leap = ability.mechanic == Mechanic.leap;
-            if (ability.mechanic == Mechanic.summon && caster.artillery.unitId) ability = &artilleryBarrage;
+            if (ability.mechanic == Mechanic.summon && caster.pet.unitId) ability = &artilleryBarrage;
             if (ability.mechanic == Mechanic.analyze)
             {
-                if (caster.buff.spell != 38784) return CastResult.requiresStealth;
+                if (!caster.stealthed) return CastResult.requiresStealth;
                 foreach (id; caster.markedUntil.keys)
                     if (caster.markedUntil[id] <= simulationTime) caster.markedUntil.remove(id);
             }
-            auto origin = leap ? blinkDestination(caster.location) : caster.location;
+            auto origin = leap ? forwardDestination(caster.location) : caster.location;
             bool injection = ability.mechanic == Mechanic.injection;
             WorldUnit[] allies;
             if (support)
@@ -1054,41 +1369,68 @@ final class LocalMap
                 allies = friendlyTargets(caster, *ability, request.target, party, miss);
                 if (!allies.length) return miss;
             }
-            auto targets = injection || support ? null : targetsFor(caster, *ability, request.target, miss, origin);
-            if (!targets.length && !support && !injection && !leap && ability.mechanic != Mechanic.blink && ability.mechanic != Mechanic.summon &&
-                ability.mechanic != Mechanic.fissure && ability.mechanic != Mechanic.whirlwind) return miss;
+            auto mechanic = ability.mechanic;
+            bool retreat = ability.spell == ClassSpell.falseRetreat;
+            auto marker = ClassSpell.falseRetreat in caster.timedBuffs;
+            bool returning = retreat && marker && marker.expiresAt > simulationTime;
+            bool selfCast = retreat || mechanic == Mechanic.urgency || mechanic == Mechanic.steadfast;
+            bool nearest = mechanic == Mechanic.pounce || mechanic == Mechanic.miasma;
+            auto targets = injection || support || selfCast ? null :
+                targetsFor(caster, *ability, nearest ? 0 : request.target, miss, origin);
+            auto destination = origin;
+            if (retreat) destination = returning ? caster.retreatMarker : forwardDestination(origin, -15);
+            else if (ability.support == Support.projectedSpirit) destination = forwardDestination(origin, 25);
+            else if (ability.spell == ClassSpell.nullifier) destination = forwardDestination(origin, 8);
+            else if (ability.fieldRadius)
+                destination = targets.length ? targets[0].location : forwardDestination(origin, ability.aim.range);
+            else if (mechanic == Mechanic.pounce && targets.length)
+                destination = nearTarget(caster.location, targets[0].location);
+            else if (mechanic == Mechanic.withdrawal) destination = forwardDestination(origin, -8);
+            else if (mechanic == Mechanic.urgency || mechanic == Mechanic.blink)
+                destination = forwardDestination(origin);
+            else if (mechanic == Mechanic.miasma)
+                destination = targets.length ? targets[0].location : forwardDestination(origin, ability.aim.range);
+            if (!targets.length && ability.needsFoe) return miss;
             bool combo = ability.mechanic == Mechanic.rampage && caster.rampageUses && now < caster.rampageUntil;
             if (caster.casting.ability || now < caster.nextCast ||
-                (!combo && now < caster.cooldowns.get(base, MonoTime.init)))
+                (!combo && !returning && now < caster.cooldowns.get(base, MonoTime.init)))
                 return CastResult.cooldown;
             uint cost = ability.powerChange < 0 ? -ability.powerChange : 0;
+            if (ability.spell == ClassSpell.neutralize)
+                if (auto stacks = 58664 in caster.timedBuffs) cost += stacks.buff.stacks * 5;
             bool waived = ability.powerWaiverBuff && caster.buff.spell == ability.powerWaiverBuff;
             if (caster.power < cost || (!waived && caster.power < ability.minimumPower))
                 return caster.character.option.classId == stalkerClass ? CastResult.lowSuitPower : CastResult.lowClassPower;
-            if (ability.requiredBuff)
+            bool procWaived = ability.spell == ClassSpell.breachingStrikes && caster.buff.spell == 42908;
+            if (ability.requiredBuff && !procWaived)
             {
                 auto ready = ability.requiredBuff in caster.timedBuffs;
                 if (!ready || ready.expiresAt <= simulationTime) return CastResult.prerequisite;
             }
-            if (ability.mechanic == Mechanic.psiFinisher || ability.support == Support.reverie) cost = caster.power;
+            if (ability.spell == ClassSpell.telekineticStorm || ability.mechanic == Mechanic.psiFinisher || ability.support == Support.reverie) cost = caster.power;
             if (caster.focus < ability.focusCost) return CastResult.lowFocus;
 
+            bool moves = retreat || ability.support == Support.projectedSpirit || leap || mechanic == Mechanic.blink || mechanic == Mechanic.withdrawal ||
+                mechanic == Mechanic.urgency || mechanic == Mechanic.pounce;
+            WorldUnit.Charges* pool;
             if (ability.charges)
             {
-                ref pool = caster.recharges.require(ability.spell,
+                pool = &caster.recharges.require(ability.spell,
                     WorldUnit.Charges(ability.charges, ability.charges, ability.rechargeMs));
                 if (!pool.remaining) return CastResult.cooldown;
+            }
+            if (moves && savePosition !is null) savePosition(destination);
+            if (pool)
+            {
                 if (pool.remaining == pool.maximum) pool.next = simulationTime + pool.interval;
                 --pool.remaining;
                 if (caster.observeCharges) caster.observeCharges(ability.spell, pool.remaining);
             }
-            if ((leap || ability.mechanic == Mechanic.blink) && saveBlink !is null)
-                saveBlink(blinkDestination(caster.location));
             if (ability.requiredBuff) removeTimedBuff(caster, ability.requiredBuff);
-            bool fromStealth = caster.buff.spell == 38784;
+            bool fromStealth = caster.stealthed;
             if (fromStealth && ability.mechanic != Mechanic.analyze) removeInnate(caster);
             uint cooldown = ability.time.cooldownMs;
-            if (cooldown) caster.cooldowns[base] = now + cooldown.msecs;
+            if (cooldown && !returning) caster.cooldowns[base] = now + cooldown.msecs;
             if (ability.mechanic == Mechanic.rampage)
             {
                 if (now >= caster.rampageUntil) caster.rampageUses = 0;
@@ -1107,8 +1449,13 @@ final class LocalMap
                 uint alternate;
                 switch (ability.spell)
                 {
+                    case ClassSpell.wildBarrage: alternate = 34773; break;
+                    case ClassSpell.astralInfusion: alternate = 54717; break;
+                    case ClassSpell.chill: alternate = 43613; break;
+                    case ClassSpell.healingSalve: alternate = 47601; break;
                     case 43468: alternate = 76002; break;
                     case 34718: alternate = 34719; break;
+                    case 39068: alternate = 53286; break;
                     case 39092: alternate = 39327; break;
                     case 39132: alternate = 39133; break;
                     case 38507: alternate = 52707; break;
@@ -1131,6 +1478,7 @@ final class LocalMap
             hit.destination = targets.length ? targets[0].location : hit.origin;
             hit.telegraph = ability.aim.telegraph;
             hit.school = ability.school;
+            if (mechanic == Mechanic.miasma || ability.fieldRadius || retreat) hit.destination = destination;
             if (support)
             {
                 hit.beneficial = true;
@@ -1139,11 +1487,30 @@ final class LocalMap
             }
             if (ability.mechanic == Mechanic.barrage)
             {
-                hit.origin = caster.artillery.location;
+                hit.origin = caster.pet.location;
                 hit.controller = caster.id;
-                hit.caster = caster.artillery.unitId;
+                hit.caster = caster.pet.unitId;
             }
             hit.begin = true;
+            if (retreat)
+            {
+                if (!returning)
+                {
+                    caster.retreatMarker = origin;
+                    hit.buffCast = hit.finish = true;
+                    // The marker enables a return cast before the normal cooldown.
+                    hit.cooldown = ability.time.globalMs;
+                    broadcast(caster, hit);
+                    applyTimedBuff(caster, caster, ClassSpell.falseRetreat, 85571, 5000, 85635, hit.id);
+                    relocate(caster, destination);
+                    return CastResult.ok;
+                }
+                removeTimedBuff(caster, ClassSpell.falseRetreat);
+                hit.spell = 39255;
+                hit.cooldownSpell = ability.spell;
+                hit.cooldown = cast(uint)(caster.cooldowns[base] - now).total!"msecs";
+                hit.origin = destination;
+            }
             if (injection)
             {
                 hit.buffCast = hit.finish = true;
@@ -1168,10 +1535,17 @@ final class LocalMap
             if (ability.mechanic == Mechanic.whirlwind)
                 applyTimedBuff(caster, caster, 79695, 210042, 2500);
             auto delay = ability.mechanic == Mechanic.chargedShot ? (hit.spell == 34719 ? 7100 : 8200) : ability.time.delayMs;
+            if (hit.spell == 43613 || (hit.spell == ClassSpell.pyrokineticFlame && caster.power > 2)) delay = 0;
             if (hit.spell == 39133) delay = 7500;
             if (ability.charged) hit.chargeStage = 1;
             caster.casting = ActiveCast(ability, hit, simulationTime, simulationTime + delay, ability.time.pulses, cost, report);
-            if (support)
+            caster.casting.fromStealth = fromStealth;
+            if (ability.affliction)
+            {
+                caster.casting.attached = true;
+                foreach (npc; targets) caster.casting.victims ~= npc.unitId;
+            }
+            if (support || ability.mixed || ability.focusCost)
             {
                 caster.casting.party = party;
                 if (ability.support == Support.probes)
@@ -1181,6 +1555,13 @@ final class LocalMap
                         ally.probeCast = hit.id;
                         applyTimedBuff(caster, ally, 41334, 92704, 12000);
                     }
+                if (ability.support == Support.bolster)
+                {
+                    allies[0].bolsterCast = hit.id;
+                    caster.casting.hit.request.target = allies[0].id;
+                    applyTimedBuff(caster, allies[0], 32821, 80077, 8000);
+                    if (caster.gear.support > caster.gear.assault) restorePower(caster, 1);
+                }
                 caster.currentFocus -= ability.focusCost;
                 if (!caster.nextFocusTick) caster.nextFocusTick = simulationTime + 1000;
                 publishStat(caster, 1, caster.focus);
@@ -1190,14 +1571,30 @@ final class LocalMap
                     publishPower(caster);
                 }
             }
+            if (ability.background && cost && !support)
+            {
+                caster.power -= cost;
+                if (caster.character.option.classId == stalkerClass && !caster.nextPowerTick)
+                    caster.nextPowerTick = simulationTime + 1000;
+                publishPower(caster);
+            }
+            if (mechanic == Mechanic.miasma)
+            {
+                caster.power -= cost;
+                caster.casting.spent = 0;
+                publishPower(caster);
+            }
             if (delay)
             {
                 broadcast(caster, hit);
                 caster.casting.hit.begin = false;
             }
             else resolvePulse(caster, caster.casting, awards);
-            if (leap) relocate(caster, origin);
-            if (ability.support == Support.probes || ability.spell == 32351 || ability.mechanic == Mechanic.blade || leap || ability.mechanic == Mechanic.fissure ||
+            if (moves && mechanic != Mechanic.blink) relocate(caster, destination);
+            bool castingWindup = delay && (ability.spell == ClassSpell.ruin || ability.spell == ClassSpell.pyrokineticFlame);
+            if ((ability.background && caster.casting.ability && !castingWindup) ||
+                ability.support == Support.probes || ability.support == Support.bolster ||
+                mechanic == Mechanic.miasma || ability.spell == 32351 || ability.mechanic == Mechanic.blade || leap || ability.mechanic == Mechanic.fissure ||
                 ability.mechanic == Mechanic.barrage)
             {
                 if (leap) caster.casting.hit.origin = origin;
@@ -1244,11 +1641,21 @@ final class LocalMap
         stopCast(caster, id, false);
     }
 
-    private static CharacterLocation blinkDestination(CharacterLocation origin)
+    private static CharacterLocation forwardDestination(CharacterLocation origin, float distance = 20)
     {
-        origin.position[0] -= 20 * sin(origin.yaw);
-        origin.position[2] -= 20 * cos(origin.yaw);
+        origin.position[0] -= distance * sin(origin.yaw);
+        origin.position[2] -= distance * cos(origin.yaw);
         return origin;
+    }
+
+    // Land within melee reach without crossing through the target.
+    private static CharacterLocation nearTarget(CharacterLocation from, CharacterLocation to)
+    {
+        auto distance = sqrt(distanceSquared(from, to));
+        if (distance <= 1.5) return from;
+        foreach (i, ref coord; from.position)
+            coord += cast(float)((to.position[i] - coord) * (1 - 1.5 / distance));
+        return from;
     }
 
     private static uint chargeStage(uint spell, ulong held)
@@ -1324,6 +1731,11 @@ final class LocalMap
             case Mechanic.summon: case Mechanic.analyze: return 0;
             case Mechanic.leap: case Mechanic.blade: case Mechanic.fissure:
             case Mechanic.botShot: case Mechanic.barrage: break;
+            case Mechanic.grapple: case Mechanic.withdrawal: case Mechanic.miasma: case Mechanic.dualShock: break;
+            case Mechanic.dualFire:
+                if (active.hit.spell == 53286) { damage = 47.57; support = 0.8916; }
+                break;
+            case Mechanic.steadfast: case Mechanic.pounce: case Mechanic.geist: case Mechanic.urgency: return 0;
             case Mechanic.selectedMelee: return cast(uint)ceil(shredDamage + assault * caster.gear.assault);
             case Mechanic.actuatorStacks:
             case Mechanic.spendPerPulse:
@@ -1338,16 +1750,33 @@ final class LocalMap
             damage = 0.67;
             support = 0.0213;
         }
+        switch (active.hit.spell)
+        {
+            case ClassSpell.telekineticStorm:
+                immutable double[5] levels = [2.6, 5.21, 7.81, 10.42, 13.02];
+                immutable double[5] ratios = [0.0489, 0.0977, 0.1466, 0.1954, 0.2443];
+                damage = levels[active.spent - 1];
+                assault = ratios[active.spent - 1];
+                break;
+            case ClassSpell.neutralize: if (active.fromStealth) assault = 0.8149; break;
+            case ClassSpell.ruin: if (active.fromStealth) { damage *= 1.5; assault *= 1.5; } break;
+            case ClassSpell.nanoVirus:
+                if (active.remaining < ability.time.pulses) { damage = 2.26; support = 0.052; }
+                break;
+            case 34773: damage = 7.75; assault = 0.1455; break;
+            default: break;
+        }
         damage = caster.level * damage + assault * caster.gear.assault + support * caster.gear.support;
         if (caster.buff.spell == 42908) damage *= 1.2;
         return cast(uint)ceil(damage);
     }
 
     private WorldUnit[] friendlyTargets(WorldUnit caster, const ref Ability ability, uint preferred,
-        const(ulong)[] party, out CastResult miss)
+        const(ulong)[] party, out CastResult miss, const(CharacterLocation)* center = null)
     {
         import std.algorithm : canFind, sort;
-        auto single = ability.support == Support.targetedHeal || ability.support == Support.targetedArmor;
+        auto origin = center ? *center : caster.location;
+        auto single = ability.support == Support.targetedHeal || ability.support == Support.targetedArmor || ability.support == Support.bolster;
         if (!preferred) preferred = caster.id;
         miss = CastResult.noTarget;
         WorldUnit[] targets;
@@ -1364,15 +1793,29 @@ final class LocalMap
                 if (single) miss = CastResult.targetDead;
                 continue;
             }
-            if (distanceSquared(caster.location, ally.location) > ability.aim.range * ability.aim.range)
+            if (distanceSquared(origin, ally.location) > ability.aim.range * ability.aim.range)
             {
                 if (single) miss = CastResult.tooFar;
                 continue;
             }
-            if (ability.aim.arc == 180 && forwardTo(caster.location, ally.location) < 0) continue;
+            if (ability.support == Support.projectedSpirit && ally !is caster)
+            {
+                auto dx = ally.location.position[0] - origin.position[0];
+                auto dz = ally.location.position[2] - origin.position[2];
+                if (forwardTo(origin, ally.location) < 0 ||
+                    abs(cos(origin.yaw) * dx - sin(origin.yaw) * dz) > ability.aim.beamWidth) continue;
+            }
+            else if (ability.aim.arc < 360 && ally !is caster)
+            {
+                auto dx = ally.location.position[0] - caster.location.position[0];
+                auto dz = ally.location.position[2] - caster.location.position[2];
+                auto forward = forwardTo(caster.location, ally.location);
+                if (forward < 0 || (ability.aim.arc < 180 &&
+                    forward < sqrt(dx*dx + dz*dz) * cos(ability.aim.arc * PI / 360))) continue;
+            }
             targets ~= ally;
         }
-        bool includeSelf = ability.support != Support.runic;
+        bool includeSelf = ability.support != Support.runic && ability.support != Support.triage;
         targets.sort!((a,b) => a !is b && ((includeSelf && a is caster) ||
             ((!includeSelf || b !is caster) && (a.health < b.health || (a.health == b.health && a.id < b.id)))));
         return targets[0 .. min(targets.length, ability.aim.limit)];
@@ -1382,6 +1825,31 @@ final class LocalMap
     {
         applyTimedBuff(caster, ally, spell, effect, duration);
         ally.timedBuffs[spell].absorption = amount;
+    }
+
+    private Impact healTarget(WorldUnit caster, WorldUnit ally, uint amount)
+    {
+        Impact impact = Impact(ally.id, 0, ally.health, ally.location);
+        // Same deterministic practice roll as Medic multi-hits, on effective heals.
+        uint extra;
+        if (ally.health < ally.maxHealth && caster.character.option.classId == PlayerClass.medic &&
+            abilityFor(PlayerClass.medic, 47807, caster.level) && ++caster.healRolls % 4 == 0)
+        {
+            extra = (amount * (41756 in caster.timedBuffs ? 40 : 30) + 99) / 100;
+            applyTimedBuff(caster, caster, 59037, 141666, 5000);
+        }
+        impact.healing = min(amount, ally.maxHealth - ally.health);
+        impact.overheal = amount - impact.healing;
+        impact.multiHealing = min(extra, ally.maxHealth - ally.health - impact.healing);
+        impact.multiOverheal = extra - impact.multiHealing;
+        ally.currentHealth += impact.healing + impact.multiHealing;
+        impact.health = ally.health;
+        impact.friendly = true;
+        if (impact.healing)
+            foreach (ref mob; creaturesByWorld.get(ally.location.world, null))
+                if (ally.character.id in mob.threat)
+                    addThreat(mob, caster, (impact.healing + impact.multiHealing) * 0.5);
+        return impact;
     }
 
     private void resolveSupport(WorldUnit caster, ref ActiveCast state)
@@ -1401,7 +1869,23 @@ final class LocalMap
                     ally.location.world == caster.location.world && ally.location.zone == caster.location.zone)
                     targets ~= ally;
         }
-        else targets = friendlyTargets(caster, *ability, hit.request.target, state.party, miss);
+        else if (ability.support == Support.bolster)
+        {
+            foreach (ally; units)
+                if (ally.id == hit.request.target && ally.bolsterCast == hit.id && ally.health &&
+                    ally.phase == WorldUnit.Phase.spawned && ally.location.world == caster.location.world &&
+                    ally.location.zone == caster.location.zone) targets ~= ally;
+            if (!targets.length) state.remaining = 1;
+        }
+        else if (ability.support == Support.infusion && state.remaining != ability.time.pulses)
+        {
+            foreach (ally; units)
+                if (state.victims.canFind(ally.id) && ally.health && ally.phase == WorldUnit.Phase.spawned &&
+                    ally.location.world == caster.location.world && ally.location.zone == caster.location.zone)
+                    targets ~= ally;
+        }
+        else targets = friendlyTargets(caster, *ability, hit.request.target, state.party, miss,
+            ability.support == Support.grid ? &state.hit.origin : null);
         double scale = ability.amountPerLevel;
         double support = ability.supportRatio;
         if (ability.support == Support.reverie)
@@ -1437,11 +1921,38 @@ final class LocalMap
             scale = 77.49;
             support = 1.453;
         }
-        uint amount = cast(uint)ceil(scale * caster.level + support * caster.gear.support);
+        if (hit.spell == 54717) { scale = 7.28; support = 0.1363; }
+        if (hit.spell == 47601) { scale = 12.86; support = 0.2412; }
+        uint amount = cast(uint)ceil(scale * caster.level + support * caster.gear.support + ability.assaultRatio * caster.gear.assault);
         foreach (ally; targets)
         {
             Impact impact = Impact(ally.id, 0, ally.health, ally.location);
-            if (ability.support == Support.targetedArmor)
+            impact.friendly = true;
+            if (ability.support == Support.grid)
+                applyTimedBuff(caster, ally, ClassSpell.defenseGrid, 129039, 1000);
+            else if (ability.support == Support.defenseUnit)
+                applyTimedBuff(caster, ally, 44521, 102711, 5000);
+            else if (ability.support == Support.plasmaWall)
+            {
+                applyTimedBuff(caster, ally, ClassSpell.plasmaWall, 228472, 5000);
+                ally.timedBuffs[ClassSpell.plasmaWall].nextProc = simulationTime + 500;
+                ally.timedBuffs[ClassSpell.plasmaWall].report = state.report;
+            }
+            else if (ability.support == Support.salve)
+            {
+                auto buff = hit.spell == 47601 ? 45100u : 39386u;
+                removeTimedBuff(ally, buff == 45100 ? 39386 : 45100);
+                applyTimedBuff(caster, ally, buff, buff == 45100 ? 104567 : 86457, 12000);
+                ally.timedBuffs[buff].procAmount = amount;
+            }
+            else if (ability.support == Support.infusion && state.remaining == ability.time.pulses)
+            {
+                bool surged = hit.spell == 54717;
+                grantAbsorption(caster, ally, surged ? 78190 : 78181, surged ? 204935 : 204916, 5000,
+                    cast(uint)ceil((surged ? 92.3 : 61.43) * caster.level + (surged ? 1.73 : 1.152) * caster.gear.support));
+                state.victims ~= ally.id;
+            }
+            else if (ability.support == Support.targetedArmor)
             {
                 grantAbsorption(caster, ally, 32823, 62024, 10000, amount);
                 applyTimedBuff(caster, ally, 76766, 199192, 5000);
@@ -1454,17 +1965,7 @@ final class LocalMap
             }
             else
             {
-                impact.healing = min(amount, ally.maxHealth - ally.health);
-                impact.overheal = amount - impact.healing;
-                ally.currentHealth += impact.healing;
-                impact.health = ally.health;
-                if (impact.healing)
-                    foreach (ref mob; creaturesByWorld.get(ally.location.world, null))
-                        if (ally.character.id in mob.threat)
-                        {
-                            addThreat(mob, caster, impact.healing * 0.5);
-                            setCombat(caster, true);
-                        }
+                impact = healTarget(caster, ally, amount);
             }
             hit.impacts ~= impact;
         }
@@ -1479,7 +1980,7 @@ final class LocalMap
         else
         {
             state.hit.begin = false;
-            state.hit.origin = caster.location;
+            if (ability.support != Support.grid) state.hit.origin = caster.location;
             --state.remaining;
             state.due += ability.time.intervalMs;
         }
@@ -1496,7 +1997,7 @@ final class LocalMap
         auto ability = active.ability;
         auto kit = kitFor(caster.character.option.classId);
         auto hit = active.hit;
-        if (ability.mechanic != Mechanic.fissure && ability.mechanic != Mechanic.leap &&
+        if (!ability.fieldRadius && ability.spell != ClassSpell.falseRetreat && ability.mechanic != Mechanic.miasma && ability.mechanic != Mechanic.fissure && ability.mechanic != Mechanic.leap &&
             ability.mechanic != Mechanic.botShot && ability.mechanic != Mechanic.barrage)
             hit.origin = caster.location;
         hit.resolve = true;
@@ -1517,6 +2018,48 @@ final class LocalMap
                 if (npc.life == CreatureSpawn.Life.alive && !npc.returningHome &&
                     npc.location.zone == caster.location.zone && active.victims.canFind(npc.unitId))
                     targets ~= &npc;
+        }
+        else if (ability.spell == ClassSpell.nullifier)
+        {
+            // The six-second ground field refreshes a two-second affliction.
+            // Victims keep ticking after exiting, including after the field ends.
+            if (state.remaining > 2)
+            {
+                Ability area = *ability;
+                area.aim = Aim(ability.fieldRadius, 360, 10, 0);
+                foreach (npc; targetsFor(caster, area, 0, miss, hit.destination))
+                {
+                    auto center = state.hit.destination;
+                    auto dx = npc.location.position[0] - center.position[0];
+                    auto dz = npc.location.position[2] - center.position[2];
+                    if (abs(forwardTo(center, npc.location)) <= 7 &&
+                        abs(cos(center.yaw) * dx - sin(center.yaw) * dz) <= 7)
+                        state.afflictionEnds[npc.unitId] = state.due + 2000;
+                }
+            }
+            foreach (ref npc; creaturesByWorld.get(caster.location.world, null))
+                if (auto ends = npc.unitId in state.afflictionEnds)
+                {
+                    if (*ends < state.due || !npc.health || npc.returningHome || npc.location.zone != caster.location.zone)
+                        state.afflictionEnds.remove(npc.unitId);
+                    else targets ~= &npc;
+                }
+        }
+        else if (ability.fieldRadius)
+        {
+            if (ability.followsPrimary && hit.primary != caster.id)
+                foreach (ref npc; creaturesByWorld.get(caster.location.world, null))
+                    if (npc.unitId == hit.primary && npc.life == CreatureSpawn.Life.alive)
+                        hit.destination = state.hit.destination = npc.location;
+            Ability area = *ability;
+            area.aim = Aim(ability.fieldRadius, 360, ability.spell == ClassSpell.pyrokineticFlame || ability.spell == ClassSpell.nullifier ? 10 : 5, 0);
+            targets = targetsFor(caster, area, 0, miss, hit.destination);
+        }
+        else if (ability.mechanic == Mechanic.pounce || ability.mechanic == Mechanic.miasma)
+        {
+            Ability area = *ability;
+            area.aim = Aim(ability.mechanic == Mechanic.pounce ? 5 : fieldRadius, 360, 5, 0);
+            targets = targetsFor(caster, area, 0, miss, hit.destination);
         }
         else targets = targetsFor(caster, *ability, hit.request.target, miss, hit.origin);
         if (ability.mechanic == Mechanic.botShot && (targets.length == 0 || targets[0].unitId != hit.request.target))
@@ -1546,9 +2089,23 @@ final class LocalMap
             state = ActiveCast.init;
             return;
         }
-        if (ability.mechanic == Mechanic.summon)
+        if (ability.mechanic == Mechanic.pounce || ability.mechanic == Mechanic.urgency)
         {
-            summonArtillery(caster, active.report);
+            bool pounce = ability.mechanic == Mechanic.pounce;
+            applyTimedBuff(caster, caster, pounce ? 75208 : 41551, pounce ? 193847 : 179796, pounce ? 4000 : 5000);
+            if (!pounce) targets = null;
+        }
+        if (ability.mechanic == Mechanic.steadfast)
+        {
+            auto current = 87860 in caster.timedBuffs;
+            uint stacks = current ? min(14u, current.buff.stacks + 3) : 3;
+            applyTimedBuff(caster, caster, 87860, 229930, 8000, 229938, 0, stacks);
+            targets = null;
+        }
+        if (ability.mechanic == Mechanic.summon || ability.mechanic == Mechanic.geist)
+        {
+            summonPet(caster, active.report, ability.mechanic == Mechanic.geist,
+                targets.length ? targets[0] : null);
             targets = null;
         }
         if (ability.mechanic == Mechanic.chargedShot)
@@ -1561,8 +2118,22 @@ final class LocalMap
         }
         bool first = active.remaining == ability.time.pulses;
         bool last = active.remaining == 1;
+        if (first && ability.affliction)
+        {
+            // Reapplying one caster's affliction replaces it only on shared victims.
+            import std.algorithm : canFind;
+            foreach (ref prior; caster.ongoing)
+                if (prior.ability is ability && prior.hit.id != hit.id)
+                {
+                    uint[] retained;
+                    foreach (id; prior.victims)
+                        if (!active.victims.canFind(id)) retained ~= id;
+                    prior.victims = retained;
+                }
+        }
+        if (ability.mechanic == Mechanic.dualShock && !first) targets = null;
         // Electrocute consumes volatility on each successful pulse.
-        uint cost = first || ability.mechanic == Mechanic.spendPerPulse ? active.spent : 0;
+        uint cost = !ability.background && (first || ability.mechanic == Mechanic.spendPerPulse) ? active.spent : 0;
         if (caster.power < cost)
         {
             cancelCast(caster);
@@ -1573,7 +2144,8 @@ final class LocalMap
         foreach (target; targets)
         {
             uint raw = damageFor(caster, *target, active, beamTargets);
-            if (!raw && ability.mechanic != Mechanic.blink && ability.mechanic != Mechanic.analyze) continue;
+            if (!raw && ability.mechanic != Mechanic.blink && ability.mechanic != Mechanic.analyze &&
+                ability.mechanic != Mechanic.pounce) continue;
             if (ability.mechanic == Mechanic.analyze) caster.markedUntil[target.unitId] = simulationTime + 8000;
             if (ability.mechanic == Mechanic.fissure) target.exposedUntil = simulationTime + 8000;
             if (simulationTime < caster.markedUntil.get(target.unitId, 0))
@@ -1581,13 +2153,15 @@ final class LocalMap
             if (simulationTime < target.exposedUntil) raw = cast(uint)ceil(raw * 1.1);
             // Predictable practice rolls until gear-derived combat ratings are loaded.
             bool critical, multi;
-            if (raw && hit.caster == caster.id &&
-                ((kit.classId == PlayerClass.medic && abilityFor(kit.classId, 25692, caster.level)) ||
+            if (raw && ability.spell != plasmaCounter.spell && hit.caster == caster.id &&
+                ((kit.classId == PlayerClass.warrior && abilityFor(kit.classId, 18580, caster.level)) ||
+                 (kit.classId == PlayerClass.engineer && abilityFor(kit.classId, 25673, caster.level)) ||
+                 (kit.classId == PlayerClass.medic && abilityFor(kit.classId, 25692, caster.level)) ||
                  (kit.classId == PlayerClass.spellslinger && abilityFor(kit.classId, 30666, caster.level))))
             {
                 if (++caster.procHits % 4 == 0)
                 {
-                    critical = kit.classId == PlayerClass.spellslinger;
+                    critical = kit.classId == PlayerClass.spellslinger || kit.classId == PlayerClass.warrior;
                     multi = !critical;
                 }
             }
@@ -1604,8 +2178,10 @@ final class LocalMap
             }
             hit.impacts ~= Impact(target.unitId, dealt, target.health, target.location,
                 critical: critical, multiDamage: extra);
-            if (critical) applyTimedBuff(caster, caster, 69706, 175759, 5000);
-            if (extra) applyTimedBuff(caster, caster, 54913, 130891, 5000);
+            if (critical && kit.classId == PlayerClass.warrior) applyTimedBuff(caster, caster, 54378, 128639, 6000);
+            else if (critical) applyTimedBuff(caster, caster, 69706, 175759, 5000);
+            if (extra && kit.classId == PlayerClass.engineer) applyTimedBuff(caster, caster, 58451, 139876, 5000);
+            else if (extra) applyTimedBuff(caster, caster, 54913, 130891, 5000);
             if (!target.health)
             {
                 if (caster.markedUntil.get(target.unitId, 0) > simulationTime)
@@ -1619,6 +2195,13 @@ final class LocalMap
             }
             else
             {
+                if (ability.mechanic == Mechanic.grapple)
+                {
+                    target.sampleWalk(simulationTime);
+                    target.walkEnd = 0;
+                    target.location = nearTarget(target.location, caster.location);
+                    refreshCreatureVisibility(*target, true);
+                }
                 if (ability.disableMs && first)
                 {
                     if (target.walking)
@@ -1627,30 +2210,33 @@ final class LocalMap
                         target.walkEnd = 0;
                         refreshCreatureVisibility(*target, true);
                     }
-                    if (simulationTime + ability.disableMs >= target.control.expiresAt)
+                    bool snare = ability.controlState == 21;
+                    auto slot = snare ? &target.snare : &target.control;
+                    if (simulationTime + ability.disableMs >= slot.expiresAt)
                     {
-                        removeControl(*target);
+                        uint stacks = ability.controlEffect == 106884 && slot.tableId == 106884 ? 2 : 1;
+                        removeControl(*target, snare);
                         if (++lastEffect == 0) ++lastEffect;
-                        target.control = ControlEffect(hit.id, lastEffect, ability.controlEffect,
-                            ability.controlState, simulationTime + ability.disableMs);
-                        hit.impacts[$-1].control = target.control;
+                        *slot = ControlEffect(hit.id, lastEffect, hit.spell == 43613 ? 100017 : ability.controlEffect,
+                            ability.controlState, simulationTime + ability.disableMs, stacks);
+                        hit.impacts[$-1].control = *slot;
                     }
                 }
                 if (target.meleeDamage)
                     addThreat(*target, caster, (dealt + extra) * ability.threatMultiplier *
-                        (70333 in caster.timedBuffs ? 1.01 : 1), first ? ability.intimidateMs : 0);
+                        (70333 in caster.timedBuffs ? 1.01 : 1), first ? ability.intimidateMs : 0, hit.spell == geistStrike.spell);
                 else if (target.trainingTarget) target.recoverAt = MonoTime.currTime + 5.seconds;
             }
         }
         if (hit.impacts.length)
         {
             setCombat(caster, true);
-            if (caster.artillery.unitId && ability.mechanic != Mechanic.botShot && ability.mechanic != Mechanic.barrage)
-                caster.artilleryTarget = hit.impacts[0].target;
+            if (caster.pet.unitId && ability.mechanic != Mechanic.botShot && ability.mechanic != Mechanic.barrage)
+                caster.petTarget = hit.impacts[0].target;
             hit.primary = hit.impacts[0].target;
             hit.destination = hit.impacts[0].destination;
             caster.power -= cost;
-            bool gain = ability.powerChange > 0 && (last || ability.powerPerHit);
+            bool gain = ability.spell != ClassSpell.pyrokineticFlame && ability.powerChange > 0 && (last || ability.powerPerHit);
             if (ability.mechanic == Mechanic.actuatorStacks)
             {
                 caster.actuatorStacks = (caster.actuatorStacks + 1) % 3;
@@ -1661,14 +2247,55 @@ final class LocalMap
             if (cost && kit.classId == stalkerClass && !caster.nextPowerTick)
                 caster.nextPowerTick = simulationTime + 1000;
         }
+        if (ability.spell == ClassSpell.ruin && first) restorePower(caster, cast(uint)hit.impacts.length * 5);
+        if (ability.spell == ClassSpell.nanoVirus && hit.impacts.length)
+        {
+            uint total;
+            foreach (impact; hit.impacts) total += impact.damage + impact.multiDamage;
+            hit.impacts ~= healTarget(caster, caster, total);
+        }
+        if (ability.spell == ClassSpell.decimate && hit.impacts.length)
+            applyTimedBuff(caster, caster, 48113, 113225, 10000);
+        if (ability.spell == ClassSpell.neutralize && hit.impacts.length)
+        {
+            auto buff = 58664 in caster.timedBuffs;
+            applyTimedBuff(caster, caster, 58664, 140721, 8000, 0, 0, buff ? min(4u, buff.buff.stacks + 1) : 1);
+            if (auto pool = 48584 in caster.recharges)
+                if (pool.remaining < pool.maximum) pool.next -= min(pool.next, 2000UL);
+        }
+        if (ability.spell == ClassSpell.pyrokineticFlame)
+        {
+            if (first) restorePower(caster, 1);
+            Ability area = *ability;
+            area.aim = Aim(ability.fieldRadius, 360, 10, 0);
+            auto amount = cast(uint)ceil(6.5 * caster.level + 0.1211 * caster.gear.support);
+            auto center = state.hit.destination;
+            foreach (ally; friendlyTargets(caster, area, 0, state.party, miss, &center))
+                hit.impacts ~= healTarget(caster, ally, amount);
+        }
+        if (ability.mixed && last)
+        {
+            bool shock = ability.mechanic == Mechanic.dualShock;
+            Ability healing = *ability;
+            if (shock) healing.aim = Aim(15, 180, 5, 3358);
+            auto perLevel = shock ? 13.1 : hit.spell == 53286 ? 34.62 : 19.25;
+            auto ratio = shock ? 0.3009 : hit.spell == 53286 ? 0.6489 : 0.3611;
+            auto amount = cast(uint)ceil(perLevel * caster.level + ratio * caster.gear.support);
+            foreach (ally; friendlyTargets(caster, healing, 0, state.party, miss))
+                hit.impacts ~= healTarget(caster, ally, amount);
+            if (shock) restorePower(caster, 1);
+        }
         hit.finish = last;
         broadcast(caster, hit);
         foreach (target; targets)
-            if (first && target.control.castId == hit.id) publishCreatureEvent(*target, PeerAction.controlApplied);
+        {
+            auto applied = ability.controlState == 21 ? target.snare : target.control;
+            if (first && applied.castId == hit.id) publishControl(*target, applied, PeerAction.controlApplied);
+        }
         if (caster.power != before) publishPower(caster);
         foreach (target; targets)
             if (!target.health) foreach (item; target.loot) dropLoot(caster, *target, item);
-        if (ability.mechanic == Mechanic.blink) relocate(caster, blinkDestination(hit.origin));
+        if (ability.mechanic == Mechanic.blink) relocate(caster, forwardDestination(hit.origin));
         if (last) state = ActiveCast.init;
         else
         {
@@ -1679,7 +2306,13 @@ final class LocalMap
                 foreach (impact; hit.impacts) state.victims ~= impact.target;
             }
             --state.remaining;
-            state.due += active.attached ? 1000 : ability.time.intervalMs;
+            state.due += ability.mechanic == Mechanic.ignite ? 1000 : ability.time.intervalMs;
+            if (first && ability.background && &state == &caster.casting &&
+                (ability.spell == ClassSpell.ruin || ability.spell == ClassSpell.pyrokineticFlame) && active.due > active.started)
+            {
+                caster.ongoing ~= state;
+                state = ActiveCast.init;
+            }
         }
     }
 
@@ -1687,7 +2320,7 @@ final class LocalMap
     {
         caster.currentLocation = destination;
         ++caster.grantTicket;
-        caster.hasControl = caster.hasMoved = false;
+        caster.hasControl = caster.hasMoved = caster.onPlatform = false;
         caster.lastTime = 0;
         caster.motion = typeof(caster.motion).init;
         caster.observe(PeerAction.relocated, caster, MovementBatch.init, true);
@@ -1696,52 +2329,95 @@ final class LocalMap
         updateVisibility(caster, MovementBatch.init);
     }
 
-    private void summonArtillery(WorldUnit owner, ReportKill report)
+    private void summonPet(WorldUnit owner, ReportKill report, bool geist, CreatureSpawn* target)
     {
-        auto pet = &owner.artillery;
+        auto pet = &owner.pet;
         pet.unitId = allocateUnitId();
         pet.ownerUnitId = owner.id;
-        pet.creatureId = 42683;
-        pet.displayId = 27748;
+        pet.creatureId = geist ? 32944 : 42683;
+        pet.displayId = geist ? 21737 : 27748;
         pet.health = pet.maxHealth = 100;
         pet.level = owner.level;
         pet.faction = owner.character.option.faction;
         pet.location = owner.location;
         pet.location.position[0] += 1;
-        owner.botCredit = report;
-        owner.nextBotShot = simulationTime + 2000;
+        owner.petCredit = report;
+        owner.petDeadline = geist ? simulationTime + 15000 : 0;
+        owner.nextPetAttack = simulationTime + (geist ? 2250 : 2000);
+        if (geist)
+        {
+            applyTimedBuff(owner, owner, 70277, 178023, 15000);
+            if (target)
+            {
+                owner.petTarget = target.unitId;
+                pet.location = nearTarget(owner.location, target.location);
+            }
+        }
         refreshCreatureVisibility(*pet, false);
     }
 
-    private void tickArtillery(WorldUnit owner, ref Award[] awards)
+    private void tickPet(WorldUnit owner, ref Award[] awards)
     {
-        if (!owner.artillery.unitId || simulationTime < owner.nextBotShot) return;
-        owner.nextBotShot = simulationTime + 2000;
-        auto target = owner.selectedCreature ? owner.selectedCreature : owner.artilleryTarget;
+        if (!owner.pet.unitId) return;
+        bool geist = owner.petDeadline != 0;
+        if (geist && simulationTime >= owner.petDeadline)
+        {
+            dismissPet(owner);
+            return;
+        }
+        if (simulationTime < owner.nextPetAttack) return;
+        uint interval = geist ? 2250 : 2000;
+        owner.nextPetAttack += (1 + (simulationTime - owner.nextPetAttack) / interval) * interval;
+        auto target = owner.selectedCreature ? owner.selectedCreature : owner.petTarget;
         if (!target || target !in owner.visibleCreatures) return;
         CastResult miss;
-        auto foes = targetsFor(owner, artilleryShot, target, miss, owner.artillery.location);
+        auto strike = geist ? &geistStrike : &artilleryShot;
+        if (geist)
+        {
+            Ability pursuit = geistStrike;
+            pursuit.aim.range = 25;
+            auto nearby = targetsFor(owner, pursuit, target, miss, owner.location);
+            if (!nearby.length || nearby[0].unitId != target) return;
+            auto position = nearTarget(owner.pet.location, nearby[0].location);
+            if (position.position != owner.pet.location.position)
+            {
+                owner.pet.location = position;
+                owner.pet.sampleTime = simulationTime;
+                refreshCreatureVisibility(owner.pet, true);
+            }
+        }
+        auto foes = targetsFor(owner, *strike, target, miss, owner.pet.location);
         if (!foes.length || foes[0].unitId != target) return;
         CombatHit hit;
         hit.id = ++lastCast;
-        hit.caster = owner.artillery.unitId;
-        hit.origin = owner.artillery.location;
-        hit.spell = artilleryShot.spell;
-        hit.school = artilleryShot.school;
+        hit.caster = owner.pet.unitId;
+        hit.origin = owner.pet.location;
+        hit.spell = strike.spell;
+        hit.school = strike.school;
         hit.begin = true;
         hit.primary = hit.request.target = target;
         hit.destination = foes[0].location;
-        auto shot = ActiveCast(&artilleryShot, hit, simulationTime, simulationTime, 1, 0, owner.botCredit);
+        auto shot = ActiveCast(strike, hit, simulationTime, simulationTime, 1, 0, owner.petCredit);
         resolvePulse(owner, shot, awards);
     }
 
     private void clearCombatEffects(WorldUnit owner)
     {
         foreach (spell; owner.timedBuffs.keys) removeTimedBuff(owner, spell);
-        owner.procHits = owner.incomingSwings = 0;
+        owner.procHits = owner.incomingSwings = owner.healRolls = owner.evasionRoll = 0;
+        owner.nextDecimateReset = 0;
+        owner.bolsterCast = 0;
         owner.nextInjectionTick = 0;
         owner.probeCast = 0;
         foreach (ref active; owner.ongoing)
+        {
+            if (active.ability && active.ability.support == Support.bolster)
+                foreach (ally; units)
+                    if (ally.bolsterCast == active.hit.id)
+                    {
+                        ally.bolsterCast = 0;
+                        removeTimedBuff(ally, 32821);
+                    }
             if (active.ability && active.ability.support == Support.probes)
                 foreach (ally; units)
                     if (ally.probeCast == active.hit.id)
@@ -1749,19 +2425,34 @@ final class LocalMap
                         ally.probeCast = 0;
                         removeTimedBuff(ally, 41334);
                     }
+        }
         owner.ongoing = null;
         removeInnate(owner);
         owner.nextSurgeRecovery = 0;
         setCombat(owner, false);
         owner.markedUntil = null;
-        if (owner.artillery.unitId)
+        dismissPet(owner);
+    }
+
+    private void dismissPet(WorldUnit owner)
+    {
+        if (!owner.pet.unitId) return;
+        if (owner.petDeadline)
         {
-            owner.artillery.life = CreatureSpawn.Life.absent;
-            refreshCreatureVisibility(owner.artillery, false);
-            owner.artillery = CreatureSpawn.init;
-            owner.artilleryTarget = 0;
-            owner.botCredit = null;
+            removeTimedBuff(owner, 70277);
+            foreach (ref creature; creaturesByWorld.get(owner.location.world, null))
+                if (creature.guardianThreat.remove(owner.character.id))
+                {
+                    if (creature.threat.get(owner.character.id, 0) <= 0) creature.threat.remove(owner.character.id);
+                    selectOpponent(creature);
+                }
         }
+        owner.pet.life = CreatureSpawn.Life.absent;
+        refreshCreatureVisibility(owner.pet, false);
+        owner.pet = CreatureSpawn.init;
+        owner.petTarget = 0;
+        owner.petDeadline = 0;
+        owner.petCredit = null;
     }
 
     void updateGear(WorldUnit player, GearPower power)
@@ -1797,11 +2488,12 @@ final class LocalMap
     }
 
     private void applyTimedBuff(WorldUnit caster, WorldUnit target, uint spell, uint effect,
-        uint duration, uint secondEffect = 0, uint castId = 0)
+        uint duration, uint secondEffect = 0, uint castId = 0, uint stacks = 1)
     {
         removeTimedBuff(target, spell);
         if (!castId) castId = ++lastCast;
         auto buff = InnateBuff(castId, ++lastEffect, spell, effect, duration, caster.id);
+        buff.stacks = stacks;
         if (secondEffect)
         {
             buff.secondEffectId = ++lastEffect;
@@ -1821,10 +2513,40 @@ final class LocalMap
             player.nextInjectionTick += ticks * 1000;
             if (player.nextInjectionTick > player.injectionEnds) player.nextInjectionTick = 0;
         }
+        if (auto wall = ClassSpell.plasmaWall in player.timedBuffs)
+        {
+            while (wall.nextProc <= simulationTime && wall.nextProc <= wall.expiresAt)
+            {
+                player.power -= min(50u, player.power);
+                wall.nextProc += 500;
+                publishPower(player);
+                if (player.power < 250) { removeTimedBuff(player, ClassSpell.plasmaWall); break; }
+            }
+        }
         uint[] expired;
         foreach (spell, ref active; player.timedBuffs)
             if (active.expiresAt <= simulationTime) expired ~= spell;
-        foreach (spell; expired) removeTimedBuff(player, spell);
+        foreach (spell; expired)
+        {
+            auto ends = player.timedBuffs[spell].expiresAt;
+            removeTimedBuff(player, spell);
+            if (spell == ClassSpell.falseRetreat)
+            {
+                auto remaining = player.cooldowns.get(23587, MonoTime.init) - MonoTime.currTime;
+                if (remaining.total!"msecs" > 0)
+                {
+                    CombatHit cooldown;
+                    cooldown.caster = player.id;
+                    cooldown.buffCast = cooldown.finish = true;
+                    cooldown.cooldown = cast(uint)remaining.total!"msecs";
+                    cooldown.spell = ClassSpell.falseRetreat;
+                    player.observeHit(cooldown, true);
+                }
+            }
+            if (spell == 44521 && ends + 5000 > simulationTime)
+                grantAbsorption(player, player, 49506, 117263, cast(uint)(ends + 5000 - simulationTime),
+                    cast(uint)ceil(57.5 * player.level + 0.907 * (player.gear.assault + player.gear.support)));
+        }
     }
 
     private void removeInnate(WorldUnit player)
@@ -1835,9 +2557,50 @@ final class LocalMap
         player.buffEnds = player.nextInnatePulse = 0;
     }
 
+    private void publishHealth(WorldUnit player)
+    {
+        player.observeHealth(player.id, player.health);
+        foreach (viewer; units)
+            if (player.id in viewer.viewers) viewer.observeHealth(player.id, player.health);
+    }
+
+    private bool onThreatList(WorldUnit player)
+    {
+        foreach (ref mob; creaturesByWorld.get(player.location.world, null))
+            if (player.character.id in mob.threat) return true;
+        return false;
+    }
+
+    private void updateCombatRecovery(WorldUnit player)
+    {
+        if (player.fighting)
+        {
+            if (simulationTime < player.combatUntil) return;
+            if (onThreatList(player))
+            {
+                player.combatUntil = simulationTime + 500;
+                return;
+            }
+            setCombat(player, false);
+        }
+        if (player.health >= player.maxHealth)
+        {
+            player.nextHealthTick = 0;
+            return;
+        }
+        if (!player.nextHealthTick) player.nextHealthTick = simulationTime + 1000;
+        if (simulationTime < player.nextHealthTick) return;
+        auto ticks = 1 + (simulationTime - player.nextHealthTick) / 1000;
+        auto restored = min(player.maxHealth - player.health, ticks * (player.maxHealth / 100));
+        player.currentHealth += cast(uint)restored;
+        player.nextHealthTick = player.health == player.maxHealth ? 0 : player.nextHealthTick + ticks * 1000;
+        publishHealth(player);
+    }
+
     private void setCombat(WorldUnit player, bool fighting)
     {
         auto changed = player.fighting != fighting;
+        player.nextHealthTick = 0;
         player.combatUntil = fighting ? simulationTime + 5000 : 0;
         if (changed) notifyState(player, PeerAction.combatChanged);
     }
@@ -1852,8 +2615,6 @@ final class LocalMap
 
     private void tickInnate(WorldUnit player)
     {
-        if (player.fighting && simulationTime >= player.combatUntil)
-            setCombat(player, false);
         if (player.nextInnatePulse && simulationTime >= player.nextInnatePulse)
         {
             auto through = min(simulationTime, player.buffEnds);
@@ -1926,7 +2687,7 @@ final class LocalMap
             foreach (change; changes)
             {
                 auto player = units.get(change.character, null);
-                if (!player || player.level >= change.level) continue;
+                if (!player || player.id != change.unit || player.level >= change.level) continue;
                 auto previous = player.level;
                 player.currentLevel = change.level;
                 foreach (viewer; units)
@@ -1940,7 +2701,7 @@ final class LocalMap
         ObserveHit observeHit, ObserveHealth observeHealth, ObserveLife observeLife,
         void delegate(const ref GroundLoot, LootEvent) observeLoot = null, bool delegate() saveDeath = null,
         void delegate(uint, uint, uint) observeLevel = null, void delegate(uint, uint, uint) observePower = null,
-        ObserveBuff observeBuff = null, void delegate(uint, uint) observeCharges = null)
+        ObserveBuff observeBuff = null, void delegate(uint, uint) observeCharges = null, WorldUnit.ReportLocation saveRevival = null)
     {
         synchronized (this)
         {
@@ -1956,6 +2717,7 @@ final class LocalMap
             unit.observeLife = observeLife;
             unit.observeLoot = observeLoot;
             unit.saveDeath = saveDeath;
+            unit.saveRevival = saveRevival;
             if (!unit.health) observeLife(unit);
             updateVisibility(unit, MovementBatch.init);
         }
@@ -1968,6 +2730,7 @@ final class LocalMap
             foreach (ref creature; *creatures)
             {
                 creature.threat.remove(unit.character.id);
+                creature.guardianThreat.remove(unit.character.id);
                 if (creature.opponentCharacter != unit.character.id) continue;
                 creature.intimidatedUntil = 0;
                 selectOpponent(creature);
@@ -2021,6 +2784,7 @@ final class LocalMap
             unit.observeLife = null;
             unit.observeLoot = null;
             unit.saveDeath = null;
+            unit.saveRevival = null;
             unit.visibleLoot = null;
             unit.hear = null;
             unit.observeCreature = null;
@@ -2078,6 +2842,76 @@ unittest
     map.leave(unit);
     map.tick(leg.walkEnd + 2_000);
     assert(events.length == 2);
+}
+
+unittest
+{
+    CreatureSpawn bot;
+    bot.location = bot.home = CharacterLocation(3460, [0f,0f,0f], 0, 5966);
+    bot.meleeDamage = 25;
+    bot.health = bot.maxHealth = 150;
+    bot.detectionRadius[167] = 8;
+    auto map = new LocalMap([bot]);
+    ref sentry = map.creaturesByWorld[3460][0];
+    WorldUnit join(ulong id, uint faction, float distance, bool ready = true)
+    {
+        Character c;
+        c.id = id;
+        c.option.faction = faction;
+        c.option.classId = stalkerClass;
+        c.location = bot.home;
+        c.location.position[0] = distance;
+        auto unit = map.enter(c);
+        if (ready)
+        {
+            unit.update(MapRequest(MapAction.ready), (loc) {});
+            map.show(unit, (action, other, movement, reset) {}, (speaker, line) {},
+                (ref const CreatureSpawn npc, PeerAction action) {}, (hit, seen) {}, (id, hp) {}, (player) {});
+        }
+        return unit;
+    }
+    join(1, 167, 1, false);
+    join(2, 166, 1);
+    auto hidden = join(3, 167, 2);
+    hidden.buff.spell = 38784;
+    auto dead = join(4, 167, 1);
+    dead.currentHealth = 0;
+    auto upstairs = join(5, 167, 0);
+    upstairs.currentLocation.position[1] = 3;
+    auto otherZone = join(6, 167, 0);
+    otherZone.currentLocation.zone++;
+    auto first = join(7, 167, 8.01f);
+    auto second = join(8, 167, 9);
+    map.tick(100);
+    assert(!sentry.opponentCharacter);
+    first.currentLocation.position[0] = second.currentLocation.position[0] = 8;
+    map.tick(600);
+    assert(sentry.opponentUnit == first.id && first.fighting);
+    // Holding the creature at range prevents swings, but the encounter is active.
+    sentry.stopWalk(600);
+    sentry.control.state = 2;
+    sentry.control.id = 1;
+    sentry.control.expiresAt = 30_000;
+    first.currentHealth = 975;
+    map.tick(7000);
+    assert(first.fighting && first.health == 975 && !dead.health);
+    first.currentLocation.position[0] = second.currentLocation.position[0] = 21;
+    map.tick(7500);
+    map.tick(8000);
+    assert(!first.fighting && !sentry.opponentCharacter);
+    map.tick(9000);
+    assert(first.health == 985);
+    map.tick(12000);
+    assert(first.health == first.maxHealth && !dead.health);
+    // The configuration belongs to the spawn across corpse removal and a fresh unit ID.
+    auto oldId = sentry.unitId;
+    map.defeated(sentry);
+    first.currentLocation.position[0] = 4;
+    map.tick(16000);
+    assert(sentry.life == CreatureSpawn.Life.absent && !sentry.opponentCharacter);
+    map.tick(22000);
+    map.tick(22100);
+    assert(sentry.unitId != oldId && sentry.opponentUnit == first.id);
 }
 
 unittest
@@ -2581,4 +3415,303 @@ unittest
     tank.currentLocation.zone++;
     map.tick(6000);
     assert(tank.health == 900);
+}
+
+unittest
+{
+    // Test effects against actual World units at the level-seven boundary.
+    foreach (ref kit; starterKits)
+    foreach (ref ability; kit.abilities)
+    {
+        if (ability.requiredLevel != 7) continue;
+        CreatureSpawn bot;
+        bot.home = bot.location = CharacterLocation(3460, [0f,0f,-12f], 0);
+        bot.meleeDamage = 10;
+        bot.health = bot.maxHealth = 2000;
+        auto map = new LocalMap([bot]);
+        ref enemy = map.creaturesByWorld[3460][0];
+        Character c;
+        c.id = 1;
+        c.totalXp = 8920;
+        c.option.classId = kit.classId;
+        c.location = CharacterLocation(3460, [0f,0f,0f], 0);
+        auto caster = map.enter(c);
+        ++c.id;
+        c.location.position[2] = -2;
+        auto ally = map.enter(c);
+        uint peerMoves, mobMoves;
+        foreach (unit; [caster, ally])
+        {
+            unit.update(MapRequest(MapAction.ready), (loc) {});
+            map.show(unit, (action, other, movement, reset) {
+                if (action == PeerAction.relocated) ++peerMoves;
+            }, (speaker, line) {}, (ref const CreatureSpawn npc, PeerAction action) {
+                if (action == PeerAction.moved) ++mobMoves;
+            }, (hit, seen) {}, (id, hp) {}, (player) {});
+        }
+        auto start = caster.location;
+        CharacterLocation saved;
+        auto request = CastRequest(1, ability.support == Support.bolster ? ally.id : enemy.unitId);
+        auto useAbility = () => map.castAbility(caster, request, ability.base, null, (loc) { saved = loc; });
+        ally.currentHealth = 100;
+        caster.currentHealth = 500;
+        if (ability.mechanic == Mechanic.dualShock)
+        {
+            assert(useAbility() == CastResult.prerequisite);
+            foreach (i; 0 .. 4) map.healTarget(caster, ally, 1);
+            assert(59037 in caster.timedBuffs);
+            ally.currentHealth = 100;
+        }
+        if (ability.mechanic == Mechanic.miasma) caster.power = 35;
+        assert(useAbility() == CastResult.ok);
+        switch (ability.spell)
+        {
+            case 32132: // Grapple and follow-up melee
+                map.tick(500);
+                assert(enemy.control.state == 2 && enemy.health == 1959 && mobMoves >= 2);
+                assert(enemy.location.position[2] == -1.5f && caster.location == start);
+                assert(map.checkTarget(caster, enemy, *abilityFor(1, 18309, 7), caster.location) == CastResult.ok);
+                map.tick(1700);
+                assert(!enemy.control.id);
+                break;
+            case 54342:
+                map.tick(500);
+                assert(enemy.health == 1897 && caster.power == 250 && enemy.threat[caster.character.id] == 154.5);
+                break;
+            case 34522:
+                assert(saved == caster.location && saved.position[2] == 8 && peerMoves == 2);
+                assert(enemy.health == 1975 && enemy.snare.state == 21 && caster.recharges[34522].remaining == 1);
+                break;
+            case 41484:
+                assert(!caster.power && caster.ongoing.length == 1);
+                map.tick(1000);
+                assert(enemy.health == 1957 && map.insideMiasma(caster, enemy));
+                enemy.location.position[0] = 15;
+                enemy.walkEnd = 0;
+                map.tick(2000);
+                assert(enemy.health == 1957 && !map.insideMiasma(caster, enemy));
+                break;
+            case 32821:
+                assert(caster.focus == 930);
+                map.tick(1000);
+                assert(ally.health == 174 && caster.health == 500);
+                map.tick(8000);
+                assert(ally.health == 692 + 70 && caster.ongoing.length == 0); // seven seconds of passive recovery
+                break;
+            case 36155:
+                auto pet = caster.pet.unitId;
+                assert(caster.pet.creatureId == 32944 && pet in ally.visibleCreatures);
+                map.tick(2250);
+                assert(enemy.health == 1914 && enemy.opponentUnit == pet && enemy.guardianThreat[caster.character.id] == 344);
+                map.tick(4250);
+                assert(caster.pet.health == 90 && caster.health == 500);
+                map.tick(15000);
+                assert(!caster.pet.unitId && pet !in ally.visibleCreatures && 70277 !in caster.timedBuffs);
+                break;
+            case 41551:
+                assert(saved == caster.location && saved.position[2] == -20 && peerMoves == 2);
+                assert(41551 in caster.timedBuffs && enemy.health == 2000);
+                map.tick(5000);
+                assert(41551 !in caster.timedBuffs);
+                break;
+            case 70975:
+                assert(59037 !in caster.timedBuffs && caster.focus == 966);
+                caster.power = 1;
+                map.tick(200);
+                assert(enemy.health == 1908 && ally.health == 100);
+                map.tick(533);
+                assert(ally.health == 192 && caster.health == 592 && caster.power == 2);
+                break;
+            case 42676:
+                assert(saved == caster.location && saved.position[2] == -10.5f && peerMoves == 2);
+                assert(enemy.snare.state == 21 && 75208 in caster.timedBuffs && enemy.health == 2000);
+                assert(map.checkTarget(caster, enemy, *abilityFor(5, shredBase, 7), caster.location) == CastResult.ok);
+                break;
+            case 48117:
+                assert(caster.timedBuffs[87860].buff.stacks == 3 && caster.recharges[48117].remaining == 1);
+                caster.nextCast = MonoTime.init;
+                caster.cooldowns.remove(ability.base);
+                assert(useAbility() == CastResult.ok && caster.timedBuffs[87860].buff.stacks == 6);
+                enemy.location = start;
+                map.addThreat(enemy, caster, 1);
+                map.tick(2000);
+                assert(caster.health == 490);
+                map.tick(4000);
+                assert(caster.health == 490 && caster.timedBuffs[87860].buff.stacks == 5);
+                map.tick(8000);
+                assert(87860 !in caster.timedBuffs && caster.recharges[48117].remaining == 0);
+                break;
+            case 34353:
+                assert(enemy.health == 1883 && enemy.control.state == 2);
+                map.tick(3999);
+                assert(enemy.location == enemy.home && enemy.control.id);
+                map.tick(4000);
+                assert(!enemy.control.id);
+                break;
+            case 39068:
+                map.tick(1600);
+                assert(enemy.health == 1817 && ally.health == 235 && caster.health == 635 && caster.focus == 931);
+                break;
+            default: assert(false, "Untested level-seven grant");
+        }
+    }
+}
+
+unittest
+{
+    // Use the ordinary cast path for every grant against the same three units.
+    foreach (ref kit; starterKits)
+    foreach (ref ability; kit.abilities)
+    {
+        if (ability.requiredLevel < 8) continue;
+        CreatureSpawn dummy;
+        dummy.home = dummy.location = CharacterLocation(3460, [0f, 0f, -3f], 0);
+        dummy.trainingTarget = true;
+        dummy.health = dummy.maxHealth = 20_000;
+        auto map = new LocalMap([dummy]);
+        ref enemy = map.creaturesByWorld[3460][0];
+        Character c;
+        c.id = 1;
+        c.option.classId = kit.classId;
+        c.totalXp = levelThresholds[ability.requiredLevel - 1];
+        c.location = CharacterLocation(3460, [0f, 0f, 0f], 0);
+        auto caster = map.enter(c);
+        c.id++;
+        c.location.position[2] = -2;
+        auto ally = map.enter(c);
+        uint damage, healed, pulses;
+        void observe(const ref CombatHit hit, bool visible)
+        {
+            if (hit.caster != caster.id || !hit.resolve) return;
+            ++pulses;
+            foreach (impact; hit.impacts)
+            {
+                damage += impact.damage + impact.multiDamage;
+                healed += impact.healing + impact.multiHealing;
+            }
+        }
+        foreach (unit; [caster, ally])
+        {
+            unit.update(MapRequest(MapAction.ready), (loc) {});
+            ObserveHit listener = (hit, seen) {};
+            if (unit is caster) listener = &observe;
+            map.show(unit, (action, other, movement, reset) {}, (speaker, line) {},
+                (ref const CreatureSpawn npc, PeerAction action) {},
+                listener, (id, hp) {}, (player) {});
+        }
+        caster.currentHealth = 700;
+        ally.currentHealth = 100;
+        caster.power = kit.maximum;
+        CharacterLocation landing;
+        auto castSpell = () => map.castAbility(caster, CastRequest(1, enemy.unitId), ability.base,
+            null, (loc) { landing = loc; });
+        assert(!abilityFor(kit.classId, ability.base, ability.requiredLevel - 1));
+        if (ability.requiredBuff)
+        {
+            assert(castSpell() == CastResult.prerequisite);
+            map.applyTimedBuff(caster, caster, ability.requiredBuff, 1, 5000);
+        }
+        if (ability.spell == 32814 || ability.spell == 34836)
+        {
+            caster.power = 0;
+            assert(castSpell() == CastResult.lowClassPower);
+            caster.power = kit.maximum;
+        }
+        assert(castSpell() == CastResult.ok);
+        if (ability.affliction) enemy.location.position[0] = 18;
+        if (ability.spell == 39246)
+        {
+            assert(landing.position[2] == 15 && !damage);
+            caster.nextCast = MonoTime.init;
+            assert(castSpell() == CastResult.ok);
+            assert(landing.position[2] == 0 && enemy.control.state == 8);
+            caster.nextCast = MonoTime.init;
+            assert(castSpell() == CastResult.cooldown);
+        }
+        if (ability.support == Support.grid)
+        {
+            assert(54475 in caster.timedBuffs && 54475 in ally.timedBuffs);
+            caster.currentLocation.position[2] = 30;
+        }
+        if (ability.support == Support.infusion)
+            assert(ally.timedBuffs[78181].absorption > 0 && caster.timedBuffs[78181].absorption > 0);
+        if (ability.support == Support.defenseUnit) assert(44521 in caster.timedBuffs);
+        if (ability.support == Support.projectedSpirit) assert(landing.position[2] == -25);
+        if (ability.spell == 36821) assert(!caster.casting.ability && caster.power == kit.maximum);
+        foreach (i; 1 .. 61)
+        {
+            map.tick(i * 250);
+            if (i == 4 && ability.support == Support.grid)
+                assert(54475 !in caster.timedBuffs && 54475 in ally.timedBuffs);
+            if (i == 4 && ability.support == Support.salve)
+                assert(ally.timedBuffs[39386].procAmount > 0);
+            if (i == 20 && ability.support == Support.defenseUnit)
+                assert(44521 !in caster.timedBuffs && caster.timedBuffs[49506].absorption > 0);
+        }
+        assert(!caster.casting.ability && !caster.ongoing.length);
+        if (ability.support == Support.none)
+        {
+            import std.conv : text;
+            assert(damage > 0 && pulses == ability.time.pulses, text(ability.spell, " pulses ", pulses));
+        }
+        else if (ability.amountPerLevel && ability.support != Support.salve) assert(healed);
+        if (ability.spell == 32814) assert(!caster.power && damage >= 7 * 5 * 2.6 * caster.level);
+        if (ability.spell == 34836) assert(caster.power == 75);
+        if (ability.spell == 29888) assert(caster.recharges[29888].remaining == 1 && ally.health > 100);
+        if (ability.spell == 39361 || ability.spell == 36821) assert(healed > 0);
+        if (ability.spell == 38787) assert(caster.power == 500 && 38787 !in caster.timedBuffs);
+    }
+}
+
+unittest
+{
+    // Trigger reactive effects with creature swings, including consumption and expiry.
+    foreach (cls; [PlayerClass.warrior, PlayerClass.engineer, PlayerClass.spellslinger])
+    {
+        CreatureSpawn bot;
+        bot.home = bot.location = CharacterLocation(3460, [0f,0f,-1f], 0);
+        bot.meleeDamage = 100;
+        bot.health = bot.maxHealth = 2000;
+        auto map = new LocalMap([bot]);
+        ref enemy = map.creaturesByWorld[3460][0];
+        Character c;
+        c.id = 1;
+        c.option.classId = cls;
+        c.location = CharacterLocation(3460, [0f,0f,0f], 0);
+        c.totalXp = levelThresholds[9];
+        auto caster = map.enter(c);
+        caster.update(MapRequest(MapAction.ready), (loc) {});
+        map.show(caster, (a, u, m, r) {}, (u, l) {}, (ref const CreatureSpawn n, PeerAction a) {},
+            (hit, seen) {}, (id, hp) {}, (u) {});
+        caster.power = kitFor(cls).maximum;
+        caster.currentHealth = 800;
+        auto castSpell = (uint base) => map.castAbility(caster, CastRequest(1, enemy.unitId), base);
+        map.addThreat(enemy, caster, 1);
+        switch (cls)
+        {
+            case PlayerClass.warrior:
+                assert(castSpell(23169) == CastResult.ok);
+                map.tick(2000);
+                assert(caster.health == 750 && caster.power == 800 && enemy.health == 1930);
+                break;
+            case PlayerClass.engineer:
+                assert(castSpell(26059) == CastResult.prerequisite);
+                caster.incomingSwings = 9;
+                map.tick(2000);
+                assert(caster.health == 750 && castSpell(26059) == CastResult.ok);
+                assert(enemy.health == 1636 && 70459 !in caster.timedBuffs);
+                break;
+            case PlayerClass.spellslinger:
+                assert(castSpell(23468) == CastResult.ok);
+                map.tick(1000);
+                assert(caster.health == 800);
+                map.tick(2000);
+                assert(caster.health == 768);
+                enemy.nextSwing = 2500;
+                map.tick(2500);
+                assert(caster.health == 668); // inside the two-second proc cooldown
+                break;
+            default: assert(false);
+        }
+    }
 }

@@ -341,6 +341,18 @@ final class CharacterStore
             cast(uint)tracked, owner, quest);
     }
 
+    void setLevel(const ref Character character, uint level)
+    {
+        enforce(level >= 1 && level <= levelThresholds.length, "Invalid character level");
+        db.execute!"START TRANSACTION"();
+        scope (failure) db.execute!"ROLLBACK"();
+        if (level < character.level)
+            saveActionSet(character.id, actionSet(character.id, character.option.classId, level));
+        db.execute!(`INSERT INTO character_experience (character_id,total_xp) VALUES (?,?)
+            ON DUPLICATE KEY UPDATE total_xp=VALUES(total_xp)`)(character.id, levelThresholds[level-1]);
+        db.execute!"COMMIT"();
+    }
+
     // Called inside the transaction that consumes the kill or quest reward.
     private XpAward awardXp(ulong owner, uint requested)
     {

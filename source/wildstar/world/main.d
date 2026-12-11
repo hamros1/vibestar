@@ -6,7 +6,7 @@ import std.getopt : defaultGetoptPrinter, getopt;
 import std.stdio : stderr;
 import wildstar.mysql : DbConfig, MySql, loadMySql;
 import wildstar.realm : LocalRealm;
-import wildstar.world.creature : CreatureSpawn, loadCreatureSpawns;
+import wildstar.world.creature : CreatureSpawn, CreatureSpawnStore, loadCreatureSpawns;
 import wildstar.world.server : listenUser;
 import wildstar.cluster.worker : listenWorker;
 import wildstar.cluster.remote : RemoteVisit;
@@ -54,7 +54,7 @@ int main(string[] args)
                 spawns = loadCreatureSpawns(db, realm.id);
             }
             stderr.writefln("Loaded %s creature spawns for realm %s", spawns.length, realm.id);
-            maps = new InstanceMaps(spawns);
+            maps = new InstanceMaps(spawns, privateInstance ? null : new CreatureSpawnStore(database, realm.id));
             maps.start(privateInstance);
         }
         if (worker.length) listenWorker(maps, worker, privateInstance);

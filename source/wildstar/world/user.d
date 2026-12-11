@@ -1,5 +1,7 @@
 module wildstar.world.user;
 
+import wildstar.auth.roles : isGameMaster;
+import wildstar.world.gm;
 import wildstar.world.bag : BagRequest, BagResult, BagChange;
 import core.time : minutes, seconds;
 import std.algorithm : canFind;
@@ -23,7 +25,7 @@ import wildstar.world.map : MapEvent, WorldUnit;
 import wildstar.world.outbox : WorldOutbox;
 import wildstar.protocol.characters : characterList, creationResult, selectionUnavailable, slotEntitlement;
 import wildstar.protocol.chat : ChatChannel, Whisper, chatAccepted, chatReceived,
-    chatWhisper, readWhisper, realmTag, whisperFailed;
+    chatWhisper, readWhisper, chatSend, readSay, realmTag, whisperFailed;
 import wildstar.protocol.entry : entryComplete, returnToRoster;
 import wildstar.protocol.envelope : buildKey, openClientEnvelope, openTagged, worldKey;
 import wildstar.protocol.frame : Packet;
@@ -228,6 +230,15 @@ private final class UserSession : UserEndpoint
         {
             ubyte tag;
             inner = openTagged(packet.body, tag);
+            if (tag == realmTag && inner.opcode == chatSend)
+            {
+                auto line = readSay(inner.body);
+                if (isCommand(line.text))
+                {
+                    handleCommand(line.chatId, line.text);
+                    return;
+                }
+            }
             if (tag == realmTag && inner.opcode == chatWhisper)
             {
                 user.whisper(this, readWhisper(inner.body));
@@ -247,6 +258,61 @@ private final class UserSession : UserEndpoint
             leaveWorld();
             outbox.send(returnToRoster());
         }
+    }
+
+    private void handleCommand(ushort chatId, string text)
+    {
+        synchronized (user)
+            if (user.online.get(name.toLower, null) !is this) return;
+        send(chatAccepted(chatId, name, user.realm.name, visit.id));
+
+        auto db = new MySql(user.database);
+        scope (exit) db.close();
+        bool gm = isGameMaster(db, account);
+        GmRequest request;
+        auto error = parseCommand(text, gm, request);
+        if (error.length) { notice(error); return; }
+        switch (request.action)
+        {
+            case GmAction.help: notice(commandList(gm)); break;
+            case GmAction.identity:
+                notice(gm ? "Role: GM (inspect, progression, combat, creatures)." : "Role: player.");
+                break;
+            case GmAction.level:
+                modifyLevel(request, new CharacterStore(db));
+                break;
+            default: notice(visit.gmCommand(request)); break;
+        }
+    }
+
+    private void modifyLevel(GmRequest request, CharacterStore store)
+    {
+        bool lowered;
+        synchronized (user)
+        {
+            auto current = partyPeer.info.character;
+            if (current.level == request.level) { notice("Already at that level."); return; }
+            store.setLevel(current, request.level);
+            lowered = request.level < current.level;
+            if (lowered)
+            {
+                // Exclude the old visit from further kill credit before releasing the lock.
+                user.unpublish(this);
+            }
+            else
+            {
+                auto total = levelThresholds[request.level-1];
+                publishXp(XpAward(characterId, total - current.totalXp, total), XpReason.general, 0);
+                if (partyPeer.party) partyPeer.party.refreshMembers();
+            }
+        }
+        if (lowered)
+        {
+            notice("Level lowered. Select your character from the roster to load its spellbook and action set.");
+            leaveWorld();
+            send(returnToRoster());
+        }
+        else notice(visit.gmCommand(request));
     }
 
     private void pregame(const PregameRequest request)
@@ -488,7 +554,14 @@ private final class UserSession : UserEndpoint
 
     override void revive(CharacterLocation location)
     {
-        persistence.revive(account, user.realm.id, characterId, location);
+        // In standalone mode a GM can revive another session from its own thread.
+        if (eventStore !is null) eventStore.revive(account, user.realm.id, characterId, location);
+        else
+        {
+            auto db = new MySql(user.database);
+            scope (exit) db.close();
+            new CharacterStore(db).revive(account, user.realm.id, characterId, location);
+        }
         synchronized (user) partyPeer.info.character.location = location;
     }
 
@@ -598,7 +671,7 @@ private final class UserSession : UserEndpoint
         send(experienceGained(award.amount, reason, target));
         auto level = partyPeer.info.character.level;
         if (oldLevel == level) return null;
-        return [LevelChange(characterId, level)];
+        return [LevelChange(characterId, level, visible[characterId].unit)];
     }
 
     override Pickup collect(GroundLoot drop)

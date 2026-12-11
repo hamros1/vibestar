@@ -60,7 +60,7 @@ ubyte[] creatureUnitCreate(const ref CreatureSpawn creature)
     else b.put!8(0); // quest objective index
     writeUnitState(b, creature.location, creature.health, creature.level, creature.faction,
         creature.displayId, cast(uint)creature.sampleTime, null,
-        creature.trainingTarget || creature.meleeDamage ? creature.maxHealth : 0);
+        creature.trainingTarget || creature.meleeDamage || creature.creatureId == 32944 ? creature.maxHealth : 0);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -158,6 +158,17 @@ private void writeGear(ref BitWriter b, GearPower gear)
         b.putFloat(rating);
         b.putFloat(rating);
     }
+}
+
+ubyte[] propertyChanged(uint unit, uint property, float baseValue, float currentValue)
+{
+    BitWriter b;
+    b.put!32(unit);
+    b.put!8(1);
+    b.put!8(property);
+    b.putFloat(baseValue);
+    b.putFloat(currentValue);
+    return encodeFrame(0x93a, b.bytes);
 }
 
 ubyte[] gearProperties(uint unit, GearPower gear)

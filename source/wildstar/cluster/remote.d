@@ -16,6 +16,7 @@ import wildstar.world.combat : ActionSet;
 import wildstar.world.loot : GroundLoot;
 import wildstar.world.map : MapEvent;
 import wildstar.world.port;
+import wildstar.world.gm : GmRequest;
 
 /// One ordered command stream and one callback stream per visit. A blocked client
 /// command cannot prevent a simulation tick from delivering a frame or saving death.
@@ -81,6 +82,12 @@ final class RemoteVisit : WorldVisit
         return unpack!MapEvent(reply(commands));
     }
 
+    override string gmCommand(GmRequest request)
+    {
+        sendMessage(commands, Message.gmCommand, pack(request));
+        return unpack!string(reply(commands));
+    }
+
     private void readEvents()
     {
         try { host.serviceEvents(&dispatchEvents); }
@@ -116,6 +123,7 @@ final class RemoteVisit : WorldVisit
                 case Message.quest: result = pack(host.requestQuest(unpack!QuestCommand(event.body))); break;
                 case Message.kill: result = pack(host.reportKill(unpack!CreatureKill(event.body))); break;
                 case Message.loot: result = pack(host.collect(unpack!GroundLoot(event.body))); break;
+                case Message.flush: break;
                 case Message.end:
                     sendMessage(events, Message.reply);
                     return;

@@ -19,6 +19,7 @@ void listenUser(LocalRealm realm, DbConfig database, string creationTable, Prepa
             ON r.owner=c.owner AND r.realm=c.realm
             LEFT JOIN character_locations l ON l.character_id=c.id LIMIT 0`)();
         db.query!"SELECT owner FROM realm_tickets LIMIT 0"();
+        db.query!"SELECT account_id FROM account_gm LIMIT 0"();
         db.query!"SELECT id,character_id,worker FROM practice_instance LIMIT 0"();
         db.query!"SELECT character_id FROM character_private_instance LIMIT 0"();
         db.query!"SELECT claim_key,character_id FROM character_loot_receipt LIMIT 0"();

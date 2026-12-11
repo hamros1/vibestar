@@ -21,6 +21,7 @@ import wildstar.world.creature : CreatureSpawn;
 import wildstar.world.loot;
 import wildstar.world.map;
 import wildstar.world.port;
+import wildstar.world.gm : GmRequest, GmAction;
 import wildstar.realm : LocalRealm;
 
 /// The simulation end of one character visit. Client frames leave through User.
@@ -30,6 +31,7 @@ final class SimulationVisit : WorldVisit
     private WorldUnit unit;
     private VisitHost host;
     private string realmName;
+    private ulong instanceId;
     private bool portalEnabled;
     private QuestTemplate[] quests;
     private uint dialogUnit;
@@ -48,11 +50,23 @@ final class SimulationVisit : WorldVisit
         visit.quests = arrival.quests;
         visit.actionSet = arrival.actionSet;
         visit.realmName = arrival.realmName;
+        visit.instanceId = arrival.instanceId;
         visit.portalEnabled = arrival.portalEnabled;
         foreach (frame; arrivalPackets(unit, LocalRealm.id, arrival.bag)) host.send(frame);
         if (kitFor(unit.character.option.classId) !is null)
             foreach (frame; starterActionBar(unit.id, unit.character.option.classId, unit.level, visit.actionSet)) host.send(frame);
         return visit;
+    }
+
+    override string gmCommand(GmRequest request)
+    {
+        if (request.action == GmAction.level)
+        {
+            import wildstar.world.experience : LevelChange;
+            world.applyLevels([LevelChange(unit.character.id, request.level, unit.id)]);
+            return "Character level updated.";
+        }
+        return world.gmCommand(unit, request, instanceId);
     }
 
     override uint id() { return unit.id; }
@@ -79,7 +93,7 @@ final class SimulationVisit : WorldVisit
     {
         final switch (action)
         {
-            case PeerAction.controlApplied: case PeerAction.controlRemoved: case PeerAction.opponentChanged: assert(false);
+            case PeerAction.creatureDied: case PeerAction.controlApplied: case PeerAction.controlRemoved: case PeerAction.opponentChanged: case PeerAction.deflected: assert(false);
             case PeerAction.innateApplied: case PeerAction.innateRemoved:
                 foreach (frame; innateBuffState(other.id, other.location, other.innateBuff,
                     action == PeerAction.innateApplied)) host.send(frame);
@@ -249,7 +263,7 @@ final class SimulationVisit : WorldVisit
                                 host.send(frame);
                     },
                     (id, stat, power) => host.send(resourceChanged(id, stat, power)), &observeBuff,
-                    (spell, charges) => host.send(abilityCharges(spell, charges)));
+                    (spell, charges) => host.send(abilityCharges(spell, charges)), &host.revive);
             }
             else if (event == MapEvent.logoutStarted)
                 host.send(logoutCountdown());
@@ -342,7 +356,7 @@ final class SimulationVisit : WorldVisit
         }
         auto abilityToCast = abilityFor(unit.character.option.classId, base, unit.level);
         auto allies = abilityToCast && (abilityToCast.mechanic == Mechanic.injection ||
-            abilityToCast.support != Support.none) ? host.partyCharacters() : null;
+            abilityToCast.support != Support.none || abilityToCast.mixed || abilityToCast.spell == ClassSpell.pyrokineticFlame) ? host.partyCharacters() : null;
         auto result = world.castAbility(unit, request, base, &host.reportKill, &host.saveLocation, allies);
         debug (CombatTrace) stderr.writefln("Cast unit=%s opcode=%04x slot=%s target=%s result=%s",
             unit.id, packet.opcode, request.slot, request.target, result);
@@ -365,17 +379,21 @@ final class SimulationVisit : WorldVisit
         }
         foreach (impact; hit.impacts)
         {
-            if (!showCast || hit.beneficial) observeHealth(impact.target, impact.health);
+            if (!showCast || hit.beneficial || impact.friendly) observeHealth(impact.target, impact.health);
             if (!impact.health) host.send(unitDeathState(impact.target));
         }
         if (hit.resetCooldown && unit.id == hit.caster) host.send(abilityCooldown(hit.resetCooldown, 0));
         if (hit.finish && hit.cooldown && (unit.id == hit.caster || unit.id == hit.controller))
-            host.send(abilityCooldown(hit.controller ? 42814 : hit.spell, hit.cooldown));
+            host.send(abilityCooldown(hit.cooldownSpell ? hit.cooldownSpell : hit.controller ? 42814 : hit.spell, hit.cooldown));
     }
 
     private void observeBuff(WorldUnit target, InnateBuff buff, bool applied)
     {
         foreach (frame; innateBuffState(target.id, target.location, buff, applied)) host.send(frame);
+        if (buff.spell == 41551 || buff.spell == 75208)
+            host.send(propertyChanged(target.id, 100, 1, applied ? (buff.spell == 41551 ? 1.2f : 1.15f) : 1f));
+        if (buff.spell == 87860)
+            host.send(propertyChanged(target.id, 101, 0, applied ? buff.stacks * 0.1f : 0f));
     }
 
     private void observeHealth(uint id, uint health)
@@ -387,12 +405,20 @@ final class SimulationVisit : WorldVisit
     {
         final switch (action)
         {
+            case PeerAction.creatureDied:
+                observeHealth(creature.unitId, 0);
+                host.send(unitDeathState(creature.unitId));
+                break;
             case PeerAction.controlApplied:
             case PeerAction.controlRemoved:
                 host.send(creatureControl(creature.unitId, creature.control, action == PeerAction.controlApplied));
                 break;
             case PeerAction.innateApplied: case PeerAction.innateRemoved: case PeerAction.combatChanged:
             case PeerAction.relocated: case PeerAction.gearChanged: assert(false);
+            case PeerAction.deflected:
+                if (unit.seesPlayer(creature.opponentUnit))
+                    host.send(deflectLog(creature.unitId, creature.opponentUnit));
+                break;
             case PeerAction.opponentChanged:
                 sendOpponent(creature);
                 break;
@@ -400,6 +426,7 @@ final class SimulationVisit : WorldVisit
                 host.send(creatureUnitCreate(creature));
                 if (creature.opponentUnit) sendOpponent(creature);
                 if (creature.control.id) host.send(creatureControl(creature.unitId, creature.control, true));
+                if (creature.snare.id) host.send(creatureControl(creature.unitId, creature.snare, true));
                 if (creature.life == CreatureSpawn.Life.corpse)
                     host.send(unitDeathState(creature.unitId));
                 else if (creature.walking) host.send(creatureMovement(creature));
@@ -415,8 +442,10 @@ final class SimulationVisit : WorldVisit
 
     private void sendOpponent(const ref CreatureSpawn creature)
     {
-        auto target = unit.seesPlayer(creature.opponentUnit) ? creature.opponentUnit : 0;
-        auto threat = target ? cast(uint)min(creature.threat.get(creature.opponentCharacter, 0), uint.max) : 0;
+        auto guardian = unit.seesCreature(creature.opponentUnit);
+        auto target = guardian || unit.seesPlayer(creature.opponentUnit) ? creature.opponentUnit : 0;
+        auto threat = target ? cast(uint)min(guardian ? creature.guardianThreat.get(creature.opponentCharacter, 0) :
+            creature.threat.get(creature.opponentCharacter, 0), uint.max) : 0;
         host.send(creatureTarget(creature.unitId, target, threat));
     }
 

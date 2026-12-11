@@ -6,6 +6,7 @@ import wildstar.world.character : Character, CharacterLocation;
 import wildstar.world.quest;
 import wildstar.world.combat : ActionSet;
 import wildstar.world.experience;
+import wildstar.world.gm : GmRequest;
 import wildstar.world.loot : BagItem, GroundLoot, Pickup;
 import wildstar.world.map : MapEvent, WorldUnit;
 
@@ -42,6 +43,7 @@ interface WorldVisit
 {
     uint id();
     MapEvent input(Packet packet);
+    string gmCommand(GmRequest request);
     uint depart(); // A positive health value acknowledges release by the source.
     void close();
 }
