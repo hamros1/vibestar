@@ -30,7 +30,7 @@ class SpellCatalogTest(unittest.TestCase):
         with (DATA / "ability_grants.csv").open() as source:
             enabled = Counter(key(row) for row in csv.DictReader(source))
         self.assertEqual(enabled, Counter(key(row) for row in catalog if
-                                          row["prerequisite"] == "0" and int(row["level"]) <= 10))
+                                          row["prerequisite"] == "0" and int(row["level"]) <= 12))
 
 
 if __name__ == "__main__":

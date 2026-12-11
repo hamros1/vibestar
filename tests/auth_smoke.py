@@ -91,6 +91,15 @@ LEVEL_EIGHT_TO_TEN = {
     7: (20734, 21490, 27774, 23468, 30160),
 }
 
+LEVEL_TWELVE = {
+    1: ((18360, 32129), (18585, 32358)),
+    2: ((25739, 41543), (27082, 42894)),
+    3: ((19190, 33081), (19207, 33140)),
+    4: ((22861, 38279), (26061, 41866)),
+    5: ((23236, 38860), (23608, 39268)),
+    7: ((21056, 35356), (37920, 58428)),
+}
+
 DEFAULT_TEMPLATES = [1, 467, 468, 469, 470, 471, 472, 479, 480, 484, 485, 486, 487]
 
 
@@ -617,7 +626,7 @@ class AuthSmokeTest(unittest.TestCase):
         with self.world_session() as session:
             self.assertEqual(self.roster(session), ([expected], DEFAULT_TEMPLATES, 1))
 
-    def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=(), health=1000, ratings=()):
+    def assert_unit_create(self, entity, record, position, yaw, sender_time=0, motion=(), health=1000, ratings=(), shield=None):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         unit = entity(32)
         self.assertGreater(unit, 0)
@@ -629,13 +638,15 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual([entity(32) for _ in range(entity(6))], bones[:63])
         self.assertEqual(entity(3 + 8 + 14 + 8), 0)
         has_focus = cls in (3, 4, 7)
-        self.assertEqual(entity(5), (3 if cls in KITS else 2) + has_focus)
+        self.assertEqual(entity(5), (3 if cls in KITS else 2) + has_focus + (shield is not None))
         self.assertEqual((entity(5), entity(2), entity(32)), (0, 0, health))
         self.assertEqual((entity(5), entity(2), entity(32)), (10, 0, level))
         if cls in KITS:
             self.assertEqual((entity(5), entity(2), entity(32)), (KITS[cls][3], 1, float_bits(KITS[cls][5])))
         if has_focus:
             self.assertEqual((entity(5), entity(2), entity(32)), (1, 1, float_bits(1000)))
+        if shield is not None:
+            self.assertEqual((entity(5), entity(2), entity(32)), (20, 0, shield))
         self.assertEqual((entity(32), entity(5)), (sender_time, 2 + len(motion)))
         self.assertEqual((entity(5), entity(96), entity(1)), (2, float_bits(*position), 0))
         self.assertEqual((entity(5), entity(96), entity(1)), (14, float_bits(yaw, 0, 0), 0))
@@ -653,7 +664,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual((entity(14), entity(14)), (faction, faction))
         return unit
 
-    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False, xp=0, bindings=None, equipped=(), ratings=()):
+    def assert_arrival(self, client, record, *, nested=False, position=START_POSITION, yaw=START_YAW, world=3460, health=1000, bag=(), transfer=False, xp=0, bindings=None, equipped=(), ratings=(), shield=None):
         char_id, name, sex, race, cls, faction, level, path, bones = record
         if not transfer:
             client.send(0x7dd, struct.pack("<Q", char_id), nested=nested)
@@ -661,7 +672,7 @@ class AuthSmokeTest(unittest.TestCase):
         self.assertEqual(opcodes, (0xad, 0x262, 0x19b, 0x8b8, 0xf1, 0x636, 0x25e, 0x6bc))
         enter, entity, owner, unit_path, settings, control, state, paths = [BitFields(b).read for b in bodies]
         self.assertEqual((enter(15), enter(96), enter(64)), (world, float_bits(*position), 0))
-        unit = self.assert_unit_create(entity, record, position, yaw, health=health, ratings=ratings)
+        unit = self.assert_unit_create(entity, record, position, yaw, health=health, ratings=ratings, shield=shield)
         self.assertEqual((owner(32), owner(32)), (unit, 0))
         self.assertEqual((unit_path(32), unit_path(3)), (unit, path))
         self.assertEqual((settings(42), settings(32)), (0, 100))
@@ -695,6 +706,8 @@ class AuthSmokeTest(unittest.TestCase):
                 learned += LEVEL_SEVEN[cls]
             if level >= 8:
                 learned += LEVEL_EIGHT_TO_TEN[cls][:1 if level == 8 else 3 if level == 9 else 5]
+            if level >= 12:
+                learned += tuple(base for base, _ in LEVEL_TWELVE[cls])
             for slot, base in enumerate(bound):
                 if base:
                     op, body = client.receive()
@@ -722,6 +735,10 @@ class AuthSmokeTest(unittest.TestCase):
                 op, body = client.receive()
                 r = BitFields(body).read
                 self.assertEqual((op, r(18), r(32)), (0x914, 29888, 2))
+            if cls == 5 and level >= 12:
+                op, body = client.receive()
+                r = BitFields(body).read
+                self.assertEqual((op, r(18), r(32)), (0x914, 38860, 2))
             op, body = client.receive()
             r = BitFields(body).read
             self.assertEqual((op, r(3), r(2), r(6), r(6)), (0x19d, 0, 1, 1, 8))
@@ -1995,6 +2012,48 @@ class AuthSmokeTest(unittest.TestCase):
                 self.assertEqual((r(32), r(18)), (cast_id, {1:54475, 2:51605, 3:36009,
                                                            4:41926, 5:39361, 7:46160}[cls]))
 
+    def test_level_twelve_grants_and_saved_bindings(self):
+        mysql((ROOT / "sql/local_training_target.sql").read_text(), self.database)
+        x, y, z = START_POSITION
+        mysql(f"UPDATE creature_spawn SET x={x-3*math.sin(START_YAW)},y={y},"
+              f"z={z-3*math.cos(START_YAW)},zone=0 WHERE id=2", self.database)
+        self.stop()
+        self.start()
+        for cls, template in zip(LEVEL_TWELVE, range(467, 473)):
+            (first, _), (second, _) = LEVEL_TWELVE[cls]
+            account = f"twelve{cls}@example.test"
+            self.create_account(account, PASSWORD)
+            name = "Twelve " + ("Warrior", "Engineer", "Esper", "Medic", "Stalker", "Spellslinger")[template - 467]
+            with self.world_session(account) as client:
+                status, char = self.create(client, name, creation_id=template)
+                self.assertEqual(status, 3)
+            saved = [first, second]
+            for level, xp in ((11, 43829), (12, 43830)):
+                with self.subTest(cls=cls, level=level):
+                    mysql(f"REPLACE INTO character_experience VALUES ({char},{xp})", self.database)
+                    with self.world_session(account) as client:
+                        record, = self.roster(client)[0]
+                        self.assertEqual(record[6], level)
+                        self.assert_arrival(client, record, xp=xp)
+                        self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+                        self.bind(client, saved)
+                        r = BitFields(self.until(client, 0x19d)).read
+                        self.assertEqual((r(3), r(2), r(6)), (0, 1, 3 if level == 11 else 1))
+            with self.world_session(account) as client:
+                record, = self.roster(client)[0]
+                me = self.assert_arrival(client, record, xp=43830, bindings=saved)
+                self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+                dummy, = struct.unpack_from("<I", self.until(client, 0x262))
+                slot = 0 if cls == 5 else 1
+                spell = LEVEL_TWELVE[cls][slot][1]
+                client.send(0x9a, struct.pack("<IHIB", 101, slot, dummy if cls in (4, 5) else me, 1),
+                            map_message=True)
+                r = BitFields(self.until(client, 0x7fd)).read
+                self.assertEqual(r(32), 101)
+                cast_id = r(32)
+                r = BitFields(self.until(client, 0x7ff)).read
+                self.assertEqual((r(32), r(18)), (cast_id, spell))
+
     def test_level_seven_grants_and_sixth_slot(self):
         for fixture in ("local_training_target", "local_practice_bot"):
             mysql((ROOT / f"sql/{fixture}.sql").read_text(), self.database)
@@ -2761,6 +2820,33 @@ class AuthSmokeTest(unittest.TestCase):
             fields.write(location, 9)
             fields.write(slot, 32)
         client.send(0x182, fields.bytes(), map_message=True)
+
+    def test_emergency_reserves_with_equipped_shield(self):
+        with self.world_session() as client:
+            _, char = self.create(client, "Shield Pilot", creation_id=467)
+            mysql(f"INSERT INTO character_experience VALUES ({char},43830)", self.database)
+            guid = int(mysql(f"INSERT INTO character_inventory (character_id,bag_slot,item_id,stack_count) "
+                             f"VALUES ({char},0,9635,1); SELECT LAST_INSERT_ID()", self.database))
+            record, = self.roster(client)[0]
+            me = self.assert_arrival(client, record, xp=43830, bag=[(guid,9635,0,1)])
+            self.assertEqual(client(0xf2, bytes(2), map_message=True), (0x61, b""))
+            self.bind(client, [18585])
+            r = BitFields(self.until(client, 0x19d)).read
+            self.assertEqual((r(3), r(2), r(6)), (0, 1, 1))
+            self.move_item(client, (1,0), (0,15))
+            self.assertEqual(self.until(client, 0x569), struct.pack("<QQ", guid, 15))
+            self.assertEqual(self.until(client, 0x93a), struct.pack("<IBBff", me, 1, 41, 250, 250))
+            r = BitFields(self.until(client, 0x938)).read
+            self.assertEqual((r(32), r(5), r(32)), (me, 20, 0))
+            client.send(0x9a, struct.pack("<IHIB", 101, 0, me, 1), map_message=True)
+            r = BitFields(self.until(client, 0x938)).read
+            self.assertEqual((r(32), r(5), r(32)), (me, 20, 250))
+            r = BitFields(self.until(client, 0x938)).read
+            self.assertEqual((r(32), r(5), r(32)), (me, 21, 1))
+        with self.world_session() as client:
+            record, = self.roster(client)[0]
+            self.assert_arrival(client, record, xp=43830, bindings=[18585], equipped=[(guid,9635,15,1)],
+                                shield=250, ratings=[(35,0), (36,0), (41,250)])
 
     def test_servicebot_equipment_and_power(self):
         for fixture in ("local_practice_bot", "local_practice_gear", "local_training_target"):

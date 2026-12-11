@@ -41,7 +41,7 @@ ubyte[] playerUnitCreate(const WorldUnit player, ushort realm)
     b.put!8(0); // premium tier
     b.put!14(0); // title
     writeUnitState(b, player.location, player.health, player.level, c.option.faction, 0,
-        player.senderTime, player.activeMotion, player.maxHealth, kitFor(c.option.classId), player.resource, player.focus, player.gear);
+        player.senderTime, player.activeMotion, player.maxHealth, kitFor(c.option.classId), player.resource, player.focus, player.gear, player.shield);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -60,7 +60,7 @@ ubyte[] creatureUnitCreate(const ref CreatureSpawn creature)
     else b.put!8(0); // quest objective index
     writeUnitState(b, creature.location, creature.health, creature.level, creature.faction,
         creature.displayId, cast(uint)creature.sampleTime, null,
-        creature.trainingTarget || creature.meleeDamage || creature.creatureId == 32944 ? creature.maxHealth : 0);
+        creature.trainingTarget || creature.meleeDamage || creature.creatureId == 32944 || creature.creatureId == 42685 ? creature.maxHealth : 0);
     return encodeFrame(0x0262, b.bytes);
 }
 
@@ -75,11 +75,11 @@ ubyte[] groundLootCreate(const ref GroundLoot drop)
 }
 
 private void writeUnitState(ref BitWriter b, CharacterLocation location, uint health, uint level,
-    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, immutable(Kit)* kit = null, uint power = 0, uint focus = 0, GearPower gear = GearPower.init)
+    uint faction, uint displayId, uint senderTime, const(MovementCommand)[] motion, uint maxHealth = 0, immutable(Kit)* kit = null, uint power = 0, uint focus = 0, GearPower gear = GearPower.init, uint shield = 0)
 {
     b.put!8(0); // unit flags
     bool hasFocus = kit && usesFocus(kit.classId);
-    b.put!5((kit !is null ? 3 : 2) + hasFocus);
+    b.put!5((kit !is null ? 3 : 2) + hasFocus + (gear.shieldCapacity > 0));
     b.put!5(0); // health stat
     b.put!2(0); // integer
     b.put!32(health);
@@ -98,6 +98,12 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
         b.put!2(1);
         b.putFloat(focus);
     }
+    if (gear.shieldCapacity)
+    {
+        b.put!5(20);
+        b.put!2(0);
+        b.put!32(shield);
+    }
     b.put!32(senderTime);
     uint commandCount = 2; // position and facing
     foreach (ref cmd; motion)
@@ -112,7 +118,7 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
     foreach (ref cmd; motion)
         if (cmd.length) writeCommand(b, cmd);
     bool hasGear = gear != GearPower.init;
-    b.put!8((maxHealth ? 1 : 0) + (kit !is null ? 1 : 0) + hasFocus + (hasGear ? 2 : 0));
+    b.put!8((maxHealth ? 1 : 0) + (kit !is null ? 1 : 0) + hasFocus + (hasGear ? 2 : 0) + (gear.shieldCapacity > 0));
     if (maxHealth)
     {
         b.put!8(7); // maximum health, base and current property value
@@ -132,6 +138,12 @@ private void writeUnitState(ref BitWriter b, CharacterLocation location, uint he
         b.putFloat(practiceFocus);
     }
     if (hasGear) writeGear(b, gear);
+    if (gear.shieldCapacity)
+    {
+        b.put!8(41);
+        b.putFloat(gear.shieldCapacity);
+        b.putFloat(gear.shieldCapacity);
+    }
     b.put!7(0); // item visuals
     b.put!9(0); // active spells
     b.put!32(0); // spell ID

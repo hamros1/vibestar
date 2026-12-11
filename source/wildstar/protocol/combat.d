@@ -194,6 +194,11 @@ ubyte[] resourceChanged(uint unit, uint stat, uint power)
     BitWriter b;
     b.put!32(unit);
     b.put!5(stat);
+    if (stat == 20 || stat == 21)
+    {
+        b.put!32(power);
+        return encodeFrame(0x938, b.bytes);
+    }
     b.putFloat(power);
     return encodeFrame(0x935, b.bytes);
 }
@@ -504,7 +509,7 @@ ubyte[][] abilityHit(const ref CombatHit hit)
                 frames ~= healLog(hit, impact.target, impact.multiHealing, impact.multiOverheal, true);
             continue;
         }
-        if (hit.spell == 34355 || hit.spell == 38803 || hit.spell == 42676) continue; // Gate only applies control
+        if ((!impact.damage && impact.control.id) || hit.spell == 34355 || hit.spell == 38803 || hit.spell == 42676) continue; // Gate only applies control
         frames ~= damageLog(hit, impact, impact.damage, false);
         if (impact.multiDamage) frames ~= damageLog(hit, impact, impact.multiDamage, true);
         frames ~= healthChanged(impact.target, impact.health);

@@ -8,6 +8,7 @@ enum inventoryEquipped = 0u, inventoryBag = 1u;
 struct GearPower
 {
     float assault = 0, support = 0;
+    uint shieldCapacity;
 }
 
 struct EquipmentTemplate
@@ -18,7 +19,11 @@ struct EquipmentTemplate
 
 // Build 16042 Item2 88041, Item2Type 301 and ItemSlot 60. GameFormula 549
 // gives 3.6 * item level 9. Formula 1265 splits the balanced rating equally.
-immutable equipmentTemplates = [EquipmentTemplate(88041, 10, 5, GearPower(20.0475f, 20.0475f))];
+immutable equipmentTemplates = [
+    EquipmentTemplate(88041, 10, 5, GearPower(20.0475f, 20.0475f)),
+    // Scout's Resonant Aegis. Build 16042 identifies the slot and level. The capacity is practice tuning.
+    EquipmentTemplate(9635, 15, 6, GearPower(0, 0, 250))
+];
 
 immutable(EquipmentTemplate)* equipmentFor(uint item) pure @safe
 {
@@ -37,6 +42,7 @@ GearPower equippedPower(const(BagItem)[] items) pure @safe
         if (!gear || gear.slot != item.slot || item.count != 1) continue;
         total.assault += gear.power.assault;
         total.support += gear.power.support;
+        total.shieldCapacity += gear.power.shieldCapacity;
     }
     return total;
 }

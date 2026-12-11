@@ -211,7 +211,7 @@ At **4,320 total XP**, the fifth action slot opens. The new ability appears in t
 
 For repeatable practice, every fourth damaging impact from a Medic with Atomize learned rolls a multi-hit, and every fourth from a Spellslinger with Flame Burst learned rolls a critical. These fixed rates and the local damage multipliers are practice settings. They can be tested on the Target Dummy with Discharge and Quick Draw.
 
-The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 10`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 9, which carries item locations and equipment changes.
+The build joins combat implementations to the class, level, and spell IDs in `data/ability_grants.csv`. The same catalog drives the ability book, binding checks, and World casting. To reproduce the grants from an extracted build-16042 table, run `python3 tools/export_ability_grants.py /path/to/SpellLevel.tbl --through 12`. Raising the supported level also requires implementing each newly granted ability. User and the World workers use visit protocol version 12. Restart them together when upgrading.
 
 ### Level-six tanking and healing
 
@@ -262,9 +262,26 @@ Each class learns one tier-one ability at level 8 (12,510 cumulative XP), two at
 
 Build Psi Points before Telekinetic Storm or Volatility before Bolt Caster. Breaching Strikes opens after a critical hit, Quick Burst after a multi-hit, and Feedback after a glance. World uses deterministic practice rolls. False Retreat saves both landing positions through User and gives you five seconds to return to the marker. Damage fields, attached effects, absorbs, and healing procs run on the World clock.
 
-The practice creatures have melee attacks. Abilities that also interrupt a cast, purge an enemy buff, drain Endurance, or penetrate armor need an opponent with those systems to exercise that part of the spell. Triage restores health and an Actuator on the current unshielded loadouts. Shields from equipped generators are a separate mechanic from temporary absorption.
+The practice creatures have melee attacks. Abilities that also interrupt a cast, purge an enemy buff, drain Endurance, or penetrate armor need an opponent with those systems to exercise that part of the spell. Triage restores health, replenishes an equipped shield and generates an Actuator. Temporary absorbs and equipment shields track their own remaining amounts.
 
 The build-16042 player grant catalog in `data/spell_catalog.csv` covers levels 1–50. Each row preserves the class, grant ID, level, prerequisite, base ability, localized name, granted spell and tier, other tiers, mechanic alternate, direct cast triggers, and direct effects. Prerequisite terms use the table’s type/comparison/object/value order. To regenerate it, run `python3 tools/export_spell_catalog.py /path/to/extracted/tables /path/to/en-US.bin`. The catalog includes conditional grants and higher tiers for reference. World enables the implemented tier-one grants in `data/ability_grants.csv`.
+
+### Level 12 class abilities
+
+At 43,830 cumulative XP each class learns two more tier-one abilities. The eight action slots remain available. On a GM account, enter `/say .modify level 12` and bind the new abilities in Ability Builder.
+
+| Class | Abilities | What to try |
+| --- | --- | --- |
+| Warrior | Atomic Spear, Emergency Reserves | Glance an incoming swing to open Atomic Spear for five seconds. Emergency Reserves restores an equipped shield and grants one Interrupt Armor for five seconds. |
+| Engineer | Mortar Strike, Bruiserbot | Spend 25 Volatility on a blast that deals more damage within three metres of impact. Summon Bruiserbot alongside Artillerybot. Select an enemy and press Bruiserbot again to command Blitz and draw its attacks for four seconds. |
+| Esper | Fade Out, Soothe | Jump back eight metres and pacify nearby enemies for four seconds. Hold Soothe for 1.25 or 2.5 seconds before releasing for a stronger heal and one or two Psi Points. |
+| Medic | Restrictor, Quantum Cascade | Blink back twelve metres and draw a creature through the field at the departure point. Quantum Cascade costs one Actuator and allows another ability to start while its pulses continue. |
+| Stalker | Tether Mine, Razor Disk | A mine lasts thirty seconds and tethers the first foe that enters its trigger area. The tether allows three metres of movement for 7.5 seconds. Razor Disk hits enemies in a line and applies a ten-second deflect debuff. |
+| Spellslinger | Rapid Fire, Void Slip | Press Rapid Fire repeatedly during its seven-second sequence. Spell Surge waives the ability cooldown. Void Slip drops enemy threat and separates you from ordinary units for 3.5 seconds. Press again to return early. |
+
+World places Tether Mine at the selected foe within twenty metres or at the caster’s feet. These cast packets carry a unit ID. Free cursor placement still needs a stock-client targeting trace. Bruiserbot taunts the practice creatures, which currently attack with melee swings.
+
+To test shield restoration, apply `sql/local_practice_shield.sql` after the Servicebot fixture and restart the World workers. The bot drops **Scout’s Resonant Aegis**. Equip it in shield slot 15 at level six or higher. On this realm it holds 250 shield, redirects half of incoming melee damage, and begins recharging six seconds after a hit. Those values are practice tuning. Triage and Emergency Reserves can restore it during combat.
 
 ### Stalker combat practice
 

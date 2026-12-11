@@ -93,10 +93,13 @@ final class SimulationVisit : WorldVisit
     {
         final switch (action)
         {
-            case PeerAction.creatureDied: case PeerAction.controlApplied: case PeerAction.controlRemoved: case PeerAction.opponentChanged: case PeerAction.deflected: assert(false);
+            case PeerAction.exposeApplied: case PeerAction.exposeRemoved: case PeerAction.creatureDied: case PeerAction.controlApplied: case PeerAction.controlRemoved: case PeerAction.opponentChanged: case PeerAction.deflected: assert(false);
             case PeerAction.innateApplied: case PeerAction.innateRemoved:
                 foreach (frame; innateBuffState(other.id, other.location, other.innateBuff,
                     action == PeerAction.innateApplied)) host.send(frame);
+                break;
+            case PeerAction.shieldGearChanged:
+                host.send(propertyChanged(other.id, 41, other.gear.shieldCapacity, other.gear.shieldCapacity));
                 break;
             case PeerAction.gearChanged:
                 host.send(gearProperties(other.id, other.gear));
@@ -374,7 +377,7 @@ final class SimulationVisit : WorldVisit
             if (hit.begin && (unit.id == hit.caster || unit.id == hit.controller) && hit.request.hasClientId)
                 host.send(castConfirmed(hit));
             if (!hit.buffCast) foreach (frame; abilityHit(hit)) host.send(frame);
-            if (unit.id == hit.caster && (hit.spell == 34718 || hit.spell == 34719 || hit.spell == 39132 || hit.spell == 39133))
+            if (unit.id == hit.caster && (hit.spell == 34718 || hit.spell == 34719 || hit.spell == 39132 || hit.spell == 39133 || hit.spell == ClassSpell.soothe))
                 foreach (frame; chargeThreshold(hit)) host.send(frame);
         }
         foreach (impact; hit.impacts)
@@ -405,6 +408,12 @@ final class SimulationVisit : WorldVisit
     {
         final switch (action)
         {
+            case PeerAction.exposeApplied:
+            case PeerAction.exposeRemoved:
+                foreach (frame; innateBuffState(creature.unitId, creature.location, creature.diskExpose,
+                    action == PeerAction.exposeApplied)) host.send(frame);
+                host.send(propertyChanged(creature.unitId, 101, 0, action == PeerAction.exposeApplied ? -0.05f : 0));
+                break;
             case PeerAction.creatureDied:
                 observeHealth(creature.unitId, 0);
                 host.send(unitDeathState(creature.unitId));
@@ -414,7 +423,7 @@ final class SimulationVisit : WorldVisit
                 host.send(creatureControl(creature.unitId, creature.control, action == PeerAction.controlApplied));
                 break;
             case PeerAction.innateApplied: case PeerAction.innateRemoved: case PeerAction.combatChanged:
-            case PeerAction.relocated: case PeerAction.gearChanged: assert(false);
+            case PeerAction.relocated: case PeerAction.gearChanged: case PeerAction.shieldGearChanged: assert(false);
             case PeerAction.deflected:
                 if (unit.seesPlayer(creature.opponentUnit))
                     host.send(deflectLog(creature.unitId, creature.opponentUnit));
@@ -424,8 +433,10 @@ final class SimulationVisit : WorldVisit
                 break;
             case PeerAction.appeared:
                 host.send(creatureUnitCreate(creature));
+                if (creature.diskExpose.effectId) observeCreature(creature, PeerAction.exposeApplied);
                 if (creature.opponentUnit) sendOpponent(creature);
                 if (creature.control.id) host.send(creatureControl(creature.unitId, creature.control, true));
+                if (creature.tether.id) host.send(creatureControl(creature.unitId, creature.tether, true));
                 if (creature.snare.id) host.send(creatureControl(creature.unitId, creature.snare, true));
                 if (creature.life == CreatureSpawn.Life.corpse)
                     host.send(unitDeathState(creature.unitId));

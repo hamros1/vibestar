@@ -4,7 +4,7 @@ import std.conv : to;
 import core.time : MonoTime;
 import std.math : atan2, cos, sin, sqrt, PI;
 import std.random : uniform;
-import wildstar.world.combat : ControlEffect;
+import wildstar.world.combat : ControlEffect, InnateBuff;
 import wildstar.world.loot : LootTemplate;
 import std.exception : enforce;
 import wildstar.mysql : MySql, DbConfig;
@@ -31,8 +31,12 @@ struct CreatureSpawn
     uint opponentUnit;
     double[ulong] threat; // character ID to accumulated threat in this encounter
     double[ulong] guardianThreat; // Geist threat, keyed by its owner
-    ControlEffect control, snare;
-    uint blindSwings;
+    ControlEffect control, snare, tether;
+    uint blindSwings, tauntingBot;
+    ulong[uint] pacifiedUntil;
+    float[3] tetherAnchor;
+    InnateBuff diskExpose;
+    ulong diskExposeUntil;
     bool returningHome;
     MonoTime recoverAt;
     CharacterLocation home, location;
@@ -55,8 +59,10 @@ struct CreatureSpawn
         opponentUnit = 0;
         threat = null;
         guardianThreat = null;
-        control = snare = ControlEffect.init;
-        blindSwings = 0;
+        control = snare = tether = ControlEffect.init;
+        blindSwings = tauntingBot = 0;
+        pacifiedUntil = null;
+        diskExpose = InnateBuff.init;
         exposedUntil = 0;
         returningHome = false;
     }
@@ -100,6 +106,16 @@ struct CreatureSpawn
 
     void walkTo(float[3] point, float speed)
     {
+        if (tether.id)
+        {
+            auto dx = point[0] - tetherAnchor[0], dz = point[2] - tetherAnchor[2];
+            auto distance = sqrt(dx * dx + dz * dz);
+            if (distance > 3)
+            {
+                point[0] = tetherAnchor[0] + dx * 3 / distance;
+                point[2] = tetherAnchor[2] + dz * 3 / distance;
+            }
+        }
         origin = location.position;
         destination = point;
         auto dx = point[0] - origin[0], dz = point[2] - origin[2];

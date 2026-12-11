@@ -11,6 +11,9 @@ enum ClassSpell : uint
     nullifier = 70757, devastatorProbes = 41470, triage = 29888, magneticLockdown = 42338, flash = 41926,
     neutralize = 38838, ruin = 38841, decimate = 48033, falseRetreat = 39246, nanoVirus = 39361,
     wildBarrage = 34772, astralInfusion = 35870, chill = 43609, healingSalve = 39121, arcaneShock = 46160,
+    atomicSpear = 32129, emergencyReserves = 32358, mortarStrike = 41543, bruiserbot = 42894,
+    fadeOut = 33081, soothe = 33140, restrictor = 38279, quantumCascade = 41866,
+    tetherMine = 38860, razorDisk = 39268, rapidFire = 35356, voidSlip = 58428,
 }
 
 enum holocrypt = 2; // GameLib.RezType.Holocrypt
@@ -49,7 +52,7 @@ enum Mechanic
     grapple, withdrawal, miasma, geist, urgency, pounce, steadfast, dualShock, dualFire
 }
 
-enum Support { none, targetedHeal, targetedArmor, reverie, runes, vitality, runic, probes, crisis, emission, bolster, projectedSpirit, triage, flash, grid, plasmaWall, defenseUnit, infusion, salve }
+enum Support { none, targetedHeal, targetedArmor, reverie, runes, vitality, runic, probes, crisis, emission, bolster, projectedSpirit, triage, flash, grid, plasmaWall, defenseUnit, infusion, salve, emergencyReserves, soothe, voidSlip }
 
 bool usesFocus(uint cls) pure @safe
 {
@@ -81,12 +84,14 @@ struct Ability
     bool followsPrimary, affliction;
     bool background() const pure @safe
     {
-        return fieldRadius > 0 || affliction || support == Support.grid || support == Support.infusion;
+        return spell == ClassSpell.quantumCascade || fieldRadius > 0 || affliction || support == Support.grid || support == Support.infusion;
     }
-    bool charged() const pure @safe { return mechanic == Mechanic.chargedShot || support == Support.vitality; }
+    bool charged() const pure @safe { return mechanic == Mechanic.chargedShot || support == Support.vitality || support == Support.soothe; }
     bool mixed() const pure @safe { return mechanic == Mechanic.dualFire || mechanic == Mechanic.dualShock; }
     bool needsFoe() const pure @safe
     {
+        if (spell == ClassSpell.bruiserbot || spell == ClassSpell.fadeOut || spell == ClassSpell.tetherMine ||
+            spell == ClassSpell.quantumCascade) return false;
         if (support != Support.none || mixed || spell == ClassSpell.falseRetreat || (fieldRadius && spell != ClassSpell.polarityField)) return false;
         switch (mechanic)
         {
@@ -148,7 +153,11 @@ private enum Kit[] combatKits = [
         Ability(18580, ClassSpell.breachingStrikes, Aim(7, 120, 5, 168), Timing(500, 10000, 300, 2, 566), 13.6, 1, 125, requiredBuff: 54378, assaultRatio: 0.4294),
         Ability(36860, ClassSpell.savageStrike, Aim(8, 90, 5, 15036), Timing(1250, 9000, 1200), 26.97, 1, 180, assaultRatio: 0.8514),
         Ability(23169, ClassSpell.plasmaWall, Aim(0, 360, 1, 0), Timing(500, 30000), 0, minimumPower: 250, support: Support.plasmaWall),
-        Ability(35526, ClassSpell.defenseGrid, Aim(15, 360, 10, 1774), Timing(1500, 30000, 0, 10, 1000), 0, support: Support.grid)]),
+        Ability(35526, ClassSpell.defenseGrid, Aim(15, 360, 10, 1774), Timing(1500, 30000, 0, 10, 1000), 0, support: Support.grid),
+        Ability(18360, ClassSpell.atomicSpear, Aim(7, 100, 5, 168), Timing(500, 10000, 366), 14.56, 2, 250,
+            requiredBuff: 50150, threatMultiplier: 2, supportRatio: 0.4597),
+        Ability(18585, ClassSpell.emergencyReserves, Aim(0, 360, 1, 9457), Timing(1500, 25000), 27.18,
+            support: Support.emergencyReserves, assaultRatio: 0.4292, supportRatio: 0.4292)]),
     Kit(2, 81347, 81353, 66, 3, 100, 0, Innate(31779, 47866, 60000, 47860, 121345, 10000, 10), [
         // Pulse Blast
         Ability(26468, 42276, Aim(25, 60, 5, 212, 2.5), Timing(1250, 0, 1250), 11.07, 1, 15, mechanic: Mechanic.generatorBeam, assaultRatio: 0.3493),
@@ -170,7 +179,10 @@ private enum Kit[] combatKits = [
         Ability(25673, ClassSpell.quickBurst, Aim(25, 45, 5, 2870, 2), Timing(500, 8000), 18.2, 2, requiredBuff: 58451, assaultRatio: 0.6),
         Ability(26059, ClassSpell.feedback, Aim(20, 35, 5, 3021, 2), Timing(0, 8000), 36.39, 2, requiredBuff: 70459, supportRatio: 1.1491),
         Ability(28614, ClassSpell.personalDefenseUnit, Aim(0, 360, 1, 4030), Timing(0, 45000), 0, support: Support.defenseUnit),
-        Ability(34176, ClassSpell.obstructVision, Aim(10, 360, 5, 7038), Timing(0, 30000), 9.9, 1, disableMs: 3750, controlEffect: 121722, controlState: 15, assaultRatio: 0.1563, supportRatio: 0.1563)]),
+        Ability(34176, ClassSpell.obstructVision, Aim(10, 360, 5, 7038), Timing(0, 30000), 9.9, 1, disableMs: 3750, controlEffect: 121722, controlState: 15, assaultRatio: 0.1563, supportRatio: 0.1563),
+        Ability(25739, ClassSpell.mortarStrike, Aim(25, 0, 1, 2873, 3), Timing(500, 10000, 250), 25.18, 2, -25,
+            assaultRatio: 0.7953, fieldRadius: 6),
+        Ability(27082, ClassSpell.bruiserbot, Aim(25, 180, 1, 9457), Timing(500, 1000), 0)]),
     Kit(3, 81351, 81357, 262152, 3, 5, 0, Innate(38012, 58586, 30000, 70369, 178429, 5000, 1), [
         // Telekinetic Strike
         Ability(19102, 32893, Aim(30, 0, 5, 133, 3), Timing(1000, 0, 1250), 18, 3, 1, assaultRatio: 0.336),
@@ -192,7 +204,11 @@ private enum Kit[] combatKits = [
         Ability(21812, ClassSpell.projectedSpirit, Aim(25, 0, 6, 1162, 3), Timing(750, 30000), 28.86, support: Support.projectedSpirit, focusCost: 40, assaultRatio: 0.27, supportRatio: 0.27),
         Ability(22282, ClassSpell.pyrokineticFlame, Aim(35, 0, 1, 4789, 3), Timing(1250, 10000, 1250, 6, 1000), 6.5, 3, 1, focusCost: 65, supportRatio: 0.1211, fieldRadius: 10, followsPrimary: true),
         Ability(19355, ClassSpell.incapacitate, Aim(30, 0, 5, 1433, 4.5), Timing(500, 40000), 13.39, 3, disableMs: 4000, controlEffect: 75512, controlState: 24, assaultRatio: 0.125, supportRatio: 0.125),
-        Ability(21613, ClassSpell.psychicFrenzy, Aim(10, 90, 5, 940), Timing(750, 0, 200, 3, 150), 7.82, 3, 1, assaultRatio: 0.1465)]),
+        Ability(21613, ClassSpell.psychicFrenzy, Aim(10, 90, 5, 940), Timing(750, 0, 200, 3, 150), 7.82, 3, 1, assaultRatio: 0.1465),
+        Ability(19190, ClassSpell.fadeOut, Aim(15, 360, 5, 192), Timing(1250, 30000), 0,
+            disableMs: 4000, controlEffect: 77810, controlState: 14),
+        Ability(19207, ClassSpell.soothe, Aim(30, 0, 5, 155, 4.5), Timing(1250, 0, 7500), 8.41,
+            support: Support.soothe, focusCost: 34, supportRatio: 0.1576)]),
     Kit(4, 81348, 81354, 260, 3, 4, 4, Innate(46615, 69450, 30000, 69450, 228911, 8000), [
         // Discharge
         Ability(38201, 58832, Aim(15, 50, 5, 2462, 1), Timing(1250, 0, 410, 3, 410), 4.26, 2, 1, mechanic: Mechanic.actuatorStacks, assaultRatio: 0.098),
@@ -214,7 +230,11 @@ private enum Kit[] combatKits = [
         Ability(25666, ClassSpell.devastatorProbes, Aim(15, 90, 5, 1080), Timing(1000, 12000, 2000, 7, 2000), 9.36, 2, -1, assaultRatio: 0.2147, affliction: true),
         Ability(16336, ClassSpell.triage, Aim(30, 360, 1, 3071), Timing(500), 13.67, 2, 1, charges: 2, rechargeMs: 20000, support: Support.triage, focusCost: 42, supportRatio: 0.3139),
         Ability(26529, ClassSpell.magneticLockdown, Aim(15, 50, 5, 2462, 1), Timing(500, 25000), 6.75, 2, disableMs: 3000, controlEffect: 96086, controlState: 2, assaultRatio: 0.0789, supportRatio: 0.0789),
-        Ability(26120, ClassSpell.flash, Aim(17.5, 180, 9, 3059), Timing(1000, 15000), 23.36, 2, -1, support: Support.flash, supportRatio: 0.5368)]),
+        Ability(26120, ClassSpell.flash, Aim(17.5, 180, 9, 3059), Timing(1000, 15000), 23.36, 2, -1, support: Support.flash, supportRatio: 0.5368),
+        Ability(22861, ClassSpell.restrictor, Aim(15, 360, 10, 1657), Timing(1000, 18000, 0, 8, 500), 0,
+            disableMs: 2000, controlEffect: 200476, controlState: 21, fieldRadius: 15),
+        Ability(26061, ClassSpell.quantumCascade, Aim(12, 100, 5, 3017), Timing(500, 1500, 500, 3, 500), 10.49, 2, -1,
+            assaultRatio: 0.2412)]),
     Kit(5, 81349, 81355, 1048580, 5, maxSuitPower, maxSuitPower, Innate(30075, 46073, 25000, 38784, 83834, 0), [
         // Shred
         Ability(shredBase, shredSpell, Aim(shredRange, 180, 1, 0), Timing(shredCooldownMs), shredDamage, 1, 0, mechanic: Mechanic.selectedMelee, assaultRatio: 0.0967),
@@ -236,7 +256,10 @@ private enum Kit[] combatKits = [
         Ability(23221, ClassSpell.ruin, Aim(6.5, 360, 5, 16332), Timing(750, 3000, 750, 7, 1000), 6.42, 2, -40, assaultRatio: 0.1477, affliction: true),
         Ability(31937, ClassSpell.decimate, Aim(6.5, 360, 5, 11137), Timing(750, 8000), 11.14, 1, supportRatio: 0.2562),
         Ability(23587, ClassSpell.falseRetreat, Aim(8, 360, 5, 10975), Timing(250, 25000), 8.19, 1, disableMs: 2000, controlEffect: 87301, controlState: 8, assaultRatio: 0.094, supportRatio: 0.094),
-        Ability(23694, ClassSpell.nanoVirus, Aim(6.5, 90, 3, 2212), Timing(500, 15000, 300, 6, 1000), 13.17, 2, -10, threatMultiplier: 1.75, supportRatio: 0.3027, affliction: true)]),
+        Ability(23694, ClassSpell.nanoVirus, Aim(6.5, 90, 3, 2212), Timing(500, 15000, 300, 6, 1000), 13.17, 2, -10, threatMultiplier: 1.75, supportRatio: 0.3027, affliction: true),
+        Ability(23236, ClassSpell.tetherMine, Aim(20, 180, 1, 1962), Timing(250), 0, charges: 2, rechargeMs: 35000),
+        Ability(23608, ClassSpell.razorDisk, Aim(30, 0, 5, 2122, 3), Timing(500, 10000), 18.89, 2, -20,
+            supportRatio: 0.4341)]),
     Kit(7, 81350, 81356, 4104, 6, 100, 100, Innate(31213, 47273, 500, 47439, 111669, 0), [
         // Quick Draw
         Ability(27638, 43468, Aim(25, 15, 3, 3693, 3), Timing(1000, 0, 0, 4, 333), 5.5, assaultRatio: 0.1029),
@@ -259,7 +282,10 @@ private enum Kit[] combatKits = [
         Ability(21490, ClassSpell.astralInfusion, Aim(25, 360, 2, 14573), Timing(1000, 24000, 0, 6, 1000), 4.84, support: Support.infusion, focusCost: 150, supportRatio: 0.0909),
         Ability(27774, ClassSpell.chill, Aim(35, 0, 5, 3729, 3), Timing(1000, 7000, 1000), 12.39, 3, disableMs: 4500, controlEffect: 100011, controlState: 21, assaultRatio: 0.2325),
         Ability(23468, ClassSpell.healingSalve, Aim(20, 360, 9, 2206), Timing(1000, 10000, 1000), 6.78, support: Support.salve, focusCost: 68, supportRatio: 0.0792),
-        Ability(30160, ClassSpell.arcaneShock, Aim(35, 0, 5, 7049, 2.5), Timing(500, 20000), 18.08, 3, assaultRatio: 0.1695, supportRatio: 0.1695)])
+        Ability(30160, ClassSpell.arcaneShock, Aim(35, 0, 5, 7049, 2.5), Timing(500, 20000), 18.08, 3, assaultRatio: 0.1695, supportRatio: 0.1695),
+        Ability(21056, ClassSpell.rapidFire, Aim(25, 0, 5, 2199, 2.5), Timing(666, 5000, 183, 3, 83), 4.75,
+            assaultRatio: 0.0889),
+        Ability(37920, ClassSpell.voidSlip, Aim(0, 360, 1, 9457), Timing(1000, 50000), 0, support: Support.voidSlip)])
 ];
 
 private Kit[] progressionKits() pure @safe
@@ -299,6 +325,11 @@ immutable Kit[] starterKits = progressionKits();
 immutable plasmaCounter = Ability(0, 57852, Aim(8, 360, 1, 0), Timing(0), 6.99, 2, supportRatio: 0.2208);
 immutable geistStrike = Ability(0, 36174, Aim(5, 360, 1, 0), Timing(0), 12.18, 3, mechanic: Mechanic.botShot,
     threatMultiplier: 4, assaultRatio: 0.114, supportRatio: 0.114);
+immutable tetherTrigger = Ability(0, 38861, Aim(2.5, 360, 1, 0), Timing(0), 0);
+immutable bruiserStrike = Ability(0, 49907, Aim(4, 360, 5, 0), Timing(0, 0, 0, 2, 250),
+    2.7, mechanic: Mechanic.botShot, threatMultiplier: 3, supportRatio: 0.0851);
+immutable bruiserBlitz = Ability(27082, 35501, Aim(25, 360, 1, 7165), Timing(500, 15000),
+    3.61, mechanic: Mechanic.barrage, intimidateMs: 4000, supportRatio: 0.1141);
 immutable artilleryShot = Ability(0, 34521, Aim(30, 360, 1, 0), Timing(0), 4.77, mechanic: Mechanic.botShot, assaultRatio: 0.1509);
 immutable artilleryBarrage = Ability(0, 49502, Aim(30, 360, 5, 0), Timing(500, 12000, 0, 6, 500),
     4.13, mechanic: Mechanic.barrage, assaultRatio: 0.13);
